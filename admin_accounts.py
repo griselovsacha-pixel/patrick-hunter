@@ -28,7 +28,7 @@ def _has_photo(me) -> bool:
     return bool(photo) and type(photo).__name__ != "UserProfilePhotoEmpty"
 
 
-def register(app, get_accounts, check_admin_auth, supabase_get):
+def register(app, get_accounts, check_admin_auth, supabase_get, get_center_meta=None):
     """get_accounts — функция, возвращающая актуальный список аккаунтов (в main.py он пересоздаётся)."""
 
     def find(number: int):
@@ -50,6 +50,13 @@ def register(app, get_accounts, check_admin_auth, supabase_get):
                 w["count"] += 1
         except Exception as e:
             logger.debug("accounts-info: withdrawals недоступны: %r", e)
+
+        meta = {}
+        if get_center_meta:
+            try:
+                meta = await get_center_meta() or {}
+            except Exception as e:
+                logger.debug("accounts-info: center meta: %r", e)
 
         now = time.time()
         out = []
@@ -79,7 +86,12 @@ def register(app, get_accounts, check_admin_auth, supabase_get):
             bio = getattr(acc, "bio_manager", None)
             started = getattr(acc, "started_at", None)
             w = withdrawn.get(n, {"stars": 0.0, "count": 0})
+            cm = meta.get(n) or {}
             out.append({
+                "source": "center" if getattr(acc, "center_id", None) else "env",
+                "center_id": getattr(acc, "center_id", None),
+                "funnel_since": cm.get("funnel_since"),
+                "funnel_until": cm.get("funnel_until"),
                 "account": n,
                 "label": acc.label,
                 "ready": bool(acc.ready),
