@@ -1421,7 +1421,7 @@ async function loadControl(force) {
         // не перерисовываем, если ничего не изменилось (иначе лагает и сбивает ввод)
         const sig = JSON.stringify(data) + "|" + Math.floor(Date.now() / 60000) + "|" +
             JSON.stringify(Object.values(accInfo).map(i => [i.balance, i.floods_1h, i.floods_24h,
-                i.withdrawn_stars, i.has_avatar, i.username, i.ready, i.referral_link]));
+                i.withdrawn_stars, i.has_avatar, i.username, i.ready, i.referral_link, i.funnel_since]));
         if (force || sig !== ctlSig) {
             ctlSig = sig;
             renderControl();
@@ -1614,7 +1614,8 @@ function renderAccountsTable() {
         const st = statusOf(i.dead, i.ready, account.connected === true);
         const name = account.name || `Аккаунт ${n}`;
         const nick = accNick(n);
-        const sub = [accFullName(n), nick, i.tg_id ? "ID " + i.tg_id : ""].filter(Boolean).join(" · ");
+        const sub = [accFullName(n), nick, i.tg_id ? "ID " + i.tg_id : "",
+            i.funnel_since ? "в воронке с " + formatDate(i.funnel_since).split(",")[0] : ""].filter(Boolean).join(" · ");
         const flood = i.floods_24h != null ? String(i.floods_24h) : "—";
         const out = i.withdrawn_stars != null ? formatStars(i.withdrawn_stars) + " ★" : "—";
         const bal = i.balance != null && i.ready ? formatStars(i.balance) + " ★" : "—";
@@ -1736,8 +1737,17 @@ function accountCard(a, titles) {
     const wLabel = w.enabled && w.active ? `день ${w.day}/${w.days}` : (w.enabled ? "завершён" : "выключен");
     const wSub = w.enabled && w.active ? (w.mode === "ultra" ? "ультра" : "обычный") + ` · ${Math.round((w.factor || 0) * 100)}% нагрузки` : "полная нагрузка";
 
+    // В воронке с (аккаунты, перенесённые из «Центра аккаунтов»)
+    let funnelCell = "";
+    if (i.funnel_since) {
+        const until = i.funnel_until ? new Date(i.funnel_until) : null;
+        const sub = until && until.getTime() > Date.now() ? "обычный прогрев до " + formatDate(i.funnel_until).split(",")[0] : "прогрев в воронке завершён";
+        funnelCell = kv("В воронке с", escapeHtml(formatDate(i.funnel_since)), escapeHtml(sub));
+    }
+
     const cells = [
         kv("Запущен", started, escapeHtml(startedSub)),
+        funnelCell,
         kv("Баланс", i.balance != null && a.ready ? formatStars(i.balance) + " ★" : "—",
             i.friends != null ? `друзей ${i.friends}${typeof i.activated === "number" ? ` · активировали ${i.activated}` : ""}` : ""),
         kv("Выведено", i.withdrawn_stars != null ? formatStars(i.withdrawn_stars) + " ★" : "—",
