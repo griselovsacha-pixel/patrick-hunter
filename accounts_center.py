@@ -18,7 +18,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 from zoneinfo import ZoneInfo
 
 import aiohttp
@@ -186,7 +186,24 @@ def guess_country(phone):
 def parse_proxy(s):
     if not s: return None
     u = urlparse(s if "://" in s else "socks5://" + s)
-    return (u.scheme.replace("socks5h", "socks5"), u.hostname, u.port, True, u.username, u.password)
+    return (u.scheme.replace("socks5h", "socks5"), u.hostname, u.port, True,
+            unquote(u.username) if u.username else None, unquote(u.password) if u.password else None)
+
+def norm_proxy(raw):
+    """Понимает socks5://user:pass@host:port, host:port, а также формат провайдеров host:port:user:pass (Webshare и др.)."""
+    raw = (raw or "").strip()
+    if not raw: return None
+    if "://" not in raw and "@" not in raw:
+        parts = raw.split(":")
+        if len(parts) == 4 and parts[1].isdigit(): raw = f"socks5://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}"
+        elif len(parts) == 4 and parts[3].isdigit(): raw = f"socks5://{parts[0]}:{parts[1]}@{parts[2]}:{parts[3]}"   # user:pass:host:port
+        elif len(parts) == 2: raw = "socks5://" + raw
+    try:
+        u = urlparse(raw if "://" in raw else "socks5://" + raw)
+        if not u.hostname or not u.port or u.scheme not in ("socks5", "socks5h", "socks4", "http", "https"): raise ValueError
+    except ValueError:
+        raise HTTPException(status_code=400, detail="неверный прокси. Формат: socks5://логин:пароль@хост:порт или хост:порт:логин:пароль")
+    return raw
 
 def make_client(sess, proxy, lang, api_id=None, api_hash=None, device=None):
     lang = lang or "ru"; kw = {}
@@ -199,6 +216,13 @@ def client_of(acc, sess):
 
 def dec(acc): return fernet.decrypt(acc["session_enc"].encode()).decode()
 
+def parse_date(v):
+    """'' / None -> None; 'YYYY-MM-DD' (или ISO с временем) -> date; иначе 400 с понятным текстом."""
+    v = (str(v) if v is not None else "").strip()
+    if not v: return None
+    try: return datetime.strptime(v[:10], "%Y-%m-%d").date()
+    except ValueError: raise HTTPException(status_code=400, detail="неверная дата, нужен формат ГГГГ-ММ-ДД")
+
 def kyiv_now(): return datetime.now(KYIV)
 
 def day_index(acc):
@@ -209,6 +233,8 @@ def pub(r):
     d = dict(r)
     for k in ("session_enc", "api_hash", "device"): d.pop(k, None)
     d["day"] = day_index(r)
+    ws = r["wstate"] or {}
+    d["wstate"] = {k: ws[k] for k in ("wait_until", "profile_done", "comment_date", "fa_off", "fails") if k in ws}   # без списков прочитанных постов
     return d
 
 def norm_channels(lst, limit=12):
@@ -309,18 +335,22 @@ async def refresh(aid, spam=True):
             proxy_status=case when proxy_on and not $3 then 'dead' else proxy_status end where id=$1""", aid, repr(e)[:300], dead)
         await log(aid, "error", f"обновление: {e!r}"); raise
 
-async def save_new(c, proxy, lang, label=None):
+async def save_new(c, proxy, lang, label=None, extra=None):
+    extra = extra or {}
     me = await c.get_me()
     sess = fernet.encrypt(StringSession.save(c.session).encode()).decode()
     ir = getattr(c, "_init_request", None)
     dev = {"device_model": ir.device_model, "system_version": ir.system_version, "app_version": ir.app_version} if ir else {}
     aid = await pool.fetchval("""
-        insert into center_accounts(label,phone,tg_id,session_enc,lang,country,proxy,proxy_on,api_id,api_hash,device)
-        values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+        insert into center_accounts(label,phone,tg_id,session_enc,lang,country,proxy,proxy_on,api_id,api_hash,device,registered_at,notes)
+        values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
         on conflict (tg_id) do update set session_enc=excluded.session_enc, last_error=null,
+            registered_at=coalesce(excluded.registered_at, center_accounts.registered_at),
+            notes=coalesce(excluded.notes, center_accounts.notes),
             status=case when center_accounts.status in ('dead','banned') then 'new' else center_accounts.status end
-        returning id""", label or me.first_name or str(me.id), me.phone, me.id, sess, lang or "ru",
-        guess_country(me.phone or ""), proxy or None, bool(proxy), c.api_id, c.api_hash, dev)
+        returning id""", (label or "").strip() or me.first_name or str(me.id), me.phone, me.id, sess, lang or "ru",
+        guess_country(me.phone or ""), proxy or None, bool(proxy), c.api_id, c.api_hash, dev,
+        parse_date(extra.get("registered_at")), (extra.get("notes") or "").strip() or None)
     await collect_info(aid, c); await log(aid, "info", "аккаунт добавлен"); await c.disconnect()
     return aid
 
@@ -721,14 +751,19 @@ async def h_tasks(aid: int):
 
 async def h_patch(aid: int, req: Request):
     d = await req.json(); acc = await get_acc(aid); q = {}
-    for k in ("label", "lang", "notes", "proxy_on"):
-        if k in d: q[k] = d[k]
-    if "status" in d and d["status"] in ("new", "warming", "ready", "working", "banned", "dead"):
-        if d["status"] == "working" and acc["status"] != "working": raise HTTPException(400, "в воронку переносят кнопкой «В основную воронку»")
-        q["status"] = d["status"]
-    for k in ("country", "proxy"):
+    for k in ("label", "notes"):
         if k in d: q[k] = (d[k] or "").strip() or None
-    if "registered_at" in d: q["registered_at"] = datetime.strptime(d["registered_at"], "%Y-%m-%d").date() if d["registered_at"] else None
+    if "lang" in d: q["lang"] = d["lang"] if d["lang"] in ("ru", "uk", "en") else "ru"
+    if "proxy_on" in d: q["proxy_on"] = bool(d["proxy_on"])
+    if "status" in d and d["status"] in ("new", "warming", "ready", "working", "banned", "dead") and d["status"] != acc["status"]:
+        if d["status"] == "working": raise HTTPException(400, "в воронку переносят кнопкой «В основную воронку»")
+        if d["status"] == "warming": raise HTTPException(400, "прогрев запускается кнопкой «Запустить» во вкладке «Прогрев»")
+        q["status"] = d["status"]
+        if acc["status"] == "working": q["farm_enabled"] = False         # вывод из воронки: бот остановит аккаунт в течение минуты
+        q["warmup_enabled"] = False
+    if "country" in d: q["country"] = (d["country"] or "").strip().upper()[:12] or None
+    if "proxy" in d: q["proxy"] = norm_proxy(d["proxy"])
+    if "registered_at" in d: q["registered_at"] = parse_date(d["registered_at"])
     if "channels" in d: q["channels"] = norm_channels(d["channels"])
     if "profile_plan" in d:
         pp = d["profile_plan"]; pp["username"] = (pp.get("username") or "").lstrip("@").strip()
@@ -752,6 +787,8 @@ async def h_check_username(aid: int, req: Request):
 async def start_warm(aid):
     acc = await get_acc(aid)
     if acc["status"] in ("working", "dead", "banned"): raise HTTPException(400, f"нельзя запускать прогрев: статус «{acc['status']}»")
+    if acc["status"] == "ready" and (day_index(acc) or 0) > (await plan_cfg())["days"]:
+        raise HTTPException(400, "прогрев уже завершён. Чтобы повторить с дня 1 — «С нуля»; чтобы работать дальше — «В воронку»")
     if not acc["channels"]: await auto_channels(aid, quiet=True)
     await pool.execute("""update center_accounts set status='warming', warmup_enabled=true,
         warmup_started_at=coalesce(warmup_started_at, now()) where id=$1""", aid)
@@ -850,17 +887,17 @@ async def h_gem_test(req: Request):
 
 # — вход —
 async def h_phone(req: Request):
-    d = await req.json(); phone = re.sub(r"\D", "", d["phone"]); dm, sv, av = random.choice(DEVICES)
+    d = await req.json(); phone = re.sub(r"\D", "", d["phone"]); dm, sv, av = random.choice(DEVICES); d["proxy"] = norm_proxy(d.get("proxy"))
     c = make_client("", d.get("proxy"), d.get("lang"), device={"device_model": dm, "system_version": sv, "app_version": av})
     await c.connect(); sent = await c.send_code_request("+" + phone); tok = secrets.token_urlsafe(8)
-    pending[tok] = dict(c=c, phone=phone, hash=sent.phone_code_hash, proxy=d.get("proxy"), lang=d.get("lang"), t=time.time())
+    pending[tok] = dict(c=c, phone=phone, hash=sent.phone_code_hash, proxy=d.get("proxy"), lang=d.get("lang"), t=time.time(), extra=d)
     return J({"token": tok})
 
 async def h_qr(req: Request):
-    d = await req.json(); dm, sv, av = random.choice(DEVICES)
+    d = await req.json(); dm, sv, av = random.choice(DEVICES); d["proxy"] = norm_proxy(d.get("proxy"))
     c = make_client("", d.get("proxy"), d.get("lang"), device={"device_model": dm, "system_version": sv, "app_version": av})
     await c.connect(); qr = await c.qr_login(); tok = secrets.token_urlsafe(8)
-    pending[tok] = dict(c=c, qr=qr, proxy=d.get("proxy"), lang=d.get("lang"), t=time.time())
+    pending[tok] = dict(c=c, qr=qr, proxy=d.get("proxy"), lang=d.get("lang"), t=time.time(), extra=d)
     return J({"token": tok, "url": qr.url})
 
 async def h_qr_poll(token: str):
@@ -874,7 +911,7 @@ async def h_qr_poll(token: str):
         except Exception: pass
         return J({"waiting": True, "url": qr.url})
     except errors.SessionPasswordNeededError: return J({"need_password": True})
-    pending.pop(token); return J({"id": await save_new(p["c"], p["proxy"], p["lang"])})
+    pending.pop(token); return J({"id": await save_new(p["c"], p["proxy"], p["lang"], p["extra"].get("label"), p["extra"])})
 
 async def h_code(req: Request):
     d = await req.json(); p = pending.get(d.get("token"))
@@ -886,10 +923,10 @@ async def h_code(req: Request):
     except errors.SessionPasswordNeededError:
         if not d.get("password"): return J({"need_password": True})
         await c.sign_in(password=d["password"])
-    pending.pop(d["token"]); return J({"id": await save_new(c, p["proxy"], p["lang"])})
+    pending.pop(d["token"]); return J({"id": await save_new(c, p["proxy"], p["lang"], p["extra"].get("label"), p["extra"])})
 
 async def _import(blob, fname, f):
-    proxy, lang, tmp = f.get("proxy") or None, f.get("lang") or "ru", tempfile.mkdtemp()
+    proxy, lang, tmp = norm_proxy(f.get("proxy")), f.get("lang") or "ru", tempfile.mkdtemp()
     aid_ = int(f["api_id"]) if str(f.get("api_id") or "").isdigit() else None
     ah_ = (f.get("api_hash") or "").strip() or None
     c = None
@@ -910,7 +947,7 @@ async def _import(blob, fname, f):
             c = TelegramClient(f"{tmp}/s", aid_ or API_ID, ah_ or API_HASH, proxy=parse_proxy(proxy))
         await c.connect()
         if not await c.is_user_authorized(): raise RuntimeError("сессия не авторизована (мертва или не тот формат/api_id)")
-        return J({"id": await save_new(c, proxy, lang, f.get("label"))})
+        return J({"id": await save_new(c, proxy, lang, f.get("label"), f)})
     except Exception:
         if c is not None:
             try: await c.disconnect()
