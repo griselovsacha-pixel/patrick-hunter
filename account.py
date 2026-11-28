@@ -76,6 +76,7 @@ class PatrickAccount:
         self.center_id = center_id   # id в «Центре аккаунтов» (None — аккаунт из переменных окружения)
         self.index = index
         self.ready = False  # True, когда клиент поднят и ловля промо/чеков запущена
+        self.started_at: float | None = None   # unix-время, когда аккаунт запущен (для «Запущен / в воронке с» в админке)
         self.dead = None    # причина, если сессия мертва (бан/отзыв/двойной запуск) — аккаунт остановлен
         self.me = None
         self.db = SupabaseStore(label)
@@ -219,6 +220,8 @@ class PatrickAccount:
         self.checks.install()  # событийное ожидание ответов бота-магазина
         await self.watcher.start()
         self.ready = True
+        if not self.started_at:
+            self.started_at = time.time()
         # Прогрев: резолвим бота-магазин заранее, чтобы первый чек не терял время
         self._warmup_task = asyncio.create_task(self.checks.warmup())
         try:
