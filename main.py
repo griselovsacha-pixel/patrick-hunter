@@ -26,6 +26,7 @@ from memguard import memory_guard_cycle, rss_mb
 from supabase_db import supabase_headers
 import db_migrate
 import accounts_center
+import admin_accounts
 from resources import ResourceSampler
 
 logging.basicConfig(
@@ -150,6 +151,7 @@ async def _funnel_add(r: dict):
     accounts.append(acc)
     hub.register(acc)
     acc._run_task = asyncio.create_task(run_account(acc))
+    _background_tasks.append(acc._run_task)
     logger.info("🔀 Воронка: аккаунт центра #%s запускается как «%s»", r["id"], acc.label)
 
 
@@ -252,6 +254,7 @@ async def lifespan(app: FastAPI):
     # стартуют в фоне, каждый в своей задаче и со своим сдвигом.
     for acc in accounts:
         acc._run_task = asyncio.create_task(run_account(acc))
+        _background_tasks.append(acc._run_task)      # как раньше: отменяется при остановке
     _background_tasks.append(asyncio.create_task(keep_alive_cycle()))
     _background_tasks.append(asyncio.create_task(memory_guard_cycle()))
     _background_tasks.append(asyncio.create_task(funnel_sync_loop()))
@@ -352,6 +355,23 @@ def check_admin_auth(
 accounts_center.setup(app, check_admin_auth)   # /accounts и /api/accounts/*
 
 
+async def _center_meta() -> dict:
+    """Даты воронки для карточек админки: номер в боте -> {center_id, funnel_since, funnel_until}."""
+    out = {}
+    try:
+        if accounts_center.ready():
+            for cid, m in (await accounts_center.funnel_meta()).items():
+                out[accounts_center.FUNNEL_BASE + cid] = {
+                    "center_id": cid,
+                    "funnel_since": m["moved_at"].isoformat() if m.get("moved_at") else None,
+                    "funnel_until": m["funnel_warmup_until"].isoformat() if m.get("funnel_warmup_until") else None,
+                    "registered_at": str(m["registered_at"]) if m.get("registered_at") else None,
+                }
+    except Exception as e:
+        logger.debug("center meta: %r", e)
+    return out
+
+
 async def supabase_get(
     table: str,
     params: dict | None = None,
@@ -413,6 +433,9 @@ async def supabase_get(
                 )
 
             return await response.json()
+
+
+admin_accounts.register(app, lambda: accounts, check_admin_auth, supabase_get, _center_meta)  # карточки аккаунтов в админке
 
 
 def _parse_datetime(value):
