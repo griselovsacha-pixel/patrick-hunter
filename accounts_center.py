@@ -74,15 +74,27 @@ DEFAULT_PLAN = {
     "profile_zones": {"name": "morning", "username": "morning", "avatar": "evening", "bio": "evening"},
     "profile_gap_min": 25,        # минимум минут между любыми двумя действиями одного аккаунта
     "funnel_days": 3,
+    "funnel_activity": {          # фоновая «человеческая» активность аккаунтов, уже работающих в воронке
+        "enabled": True,
+        "start_after_days": 1,    # начинать через столько дней после переноса в воронку
+        "off_day_chance": 0.2,    # шанс полностью «выходного» дня
+        "sessions": [1, 2],       # сессий в обычный день
+        "posts": [2, 5],          # постов за сессию
+        "max_react": 2,
+        "react_ratio": 0.4,
+        "comment_chance": 0.35},  # шанс, что в этот день будет комментарий (не при спамблоке)
     "channel_pool": [],
     "reactions": ["👍", "👍", "👍", "❤", "❤", "🔥", "😁"],
 }
 DEFAULT_GEMINI = {"enabled": True, "model": "", "temperature": 0.9,
-    "prompt": ("Ты обычный читатель телеграм-канала и пишешь комментарий под постом. "
-               "Пиши на том же языке, что и пост. Коротко (3-15 слов), живо, как реальный человек в чате: "
-               "с маленькой буквы, без хэштегов, ссылок и упоминаний, эмодзи почти никогда. "
-               "Реагируй на суть поста: мнение, короткий вопрос или реплика, не пересказывай пост и не хвали шаблонно. "
-               "Верни только текст комментария. Если пост - реклама, розыгрыш, подборка ссылок или сказать нечего - верни ровно SKIP.")}
+    "prompt": ("Ты обычный читатель телеграм-канала и пишешь короткий комментарий под постом. "
+               "ЯЗЫК: пиши строго на том же языке, что и пост (украинский пост - по-украински, русский - по-русски, английский - по-английски), не смешивай языки. "
+               "Длина 3-12 слов, живо, как реальный человек в чате: с маленькой буквы, без хэштегов, ссылок, упоминаний, без префиксов вроде «комментарий:», эмодзи почти никогда. "
+               "Реагируй на суть поста: короткое впечатление, уместный вопрос или лёгкая реплика; не пересказывай пост и не хвали шаблонно. "
+               "ПОЛИТИКА И ВОЙНА: не высказывай политических оценок, не критикуй и не оскорбляй людей, партии, власть и силовые структуры, не пиши циничных или язвительных реплик про чиновников, не спорь. "
+               "Если пост про политику, войну, мобилизацию, выборы, коррупцию, религию или конфликты - верни ровно SKIP. "
+               "Если пост - реклама, розыгрыш, подборка ссылок, сказать нечего или не уверен - верни ровно SKIP. "
+               "Верни только текст комментария.")}
 
 TABLES = ("center_accounts", "center_logs", "center_tasks", "center_settings")
 DDL = """
@@ -151,6 +163,15 @@ def sanitize_plan(p):
     for f in d["profile_days"]:
         p["profile_days"][f] = _clamp(p["profile_days"].get(f), 1, 30, 4)
         if p["profile_zones"].get(f) not in p["zones"]: p["profile_zones"][f] = d["profile_zones"][f]
+    fa, fd = p["funnel_activity"], d["funnel_activity"]
+    fa["enabled"] = bool(fa.get("enabled"))
+    fa["start_after_days"] = _clamp(fa.get("start_after_days"), 0, 30, fd["start_after_days"])
+    fa["off_day_chance"] = _clamp(fa.get("off_day_chance"), 0.0, 0.9, fd["off_day_chance"])
+    s0, s1 = _clamp(fa["sessions"][0], 1, 3, 1), _clamp(fa["sessions"][1], 1, 3, 2); fa["sessions"] = [min(s0, s1), max(s0, s1)]
+    q0, q1 = _clamp(fa["posts"][0], 1, 15, 2), _clamp(fa["posts"][1], 1, 15, 5); fa["posts"] = [min(q0, q1), max(q0, q1)]
+    fa["max_react"] = _clamp(fa.get("max_react"), 0, 6, fd["max_react"])
+    fa["react_ratio"] = _clamp(fa.get("react_ratio"), 0.0, 1.0, fd["react_ratio"])
+    fa["comment_chance"] = _clamp(fa.get("comment_chance"), 0.0, 1.0, fd["comment_chance"])
     p["reactions"] = [str(x).strip() for x in p.get("reactions") or [] if str(x).strip()] or d["reactions"]
     p["channel_pool"] = norm_channels(p.get("channel_pool"), 60)
     return p
@@ -235,6 +256,16 @@ async def funnel_accounts():
     return out
 
 
+async def funnel_meta():
+    """Даты для админки: когда аккаунт перенесён в воронку и до какого числа в боте идёт его обычный прогрев.
+    Ключ — id в центре (в боте номер = FUNNEL_BASE + id)."""
+    if pool is None: return {}
+    rows = await pool.fetch("select id, moved_at, funnel_warmup_until, registered_at, first_name, username from center_accounts "
+                            "where moved_at is not null and farm_enabled")
+    return {r["id"]: {"moved_at": r["moved_at"], "funnel_warmup_until": r["funnel_warmup_until"],
+                      "registered_at": r["registered_at"]} for r in rows}
+
+
 # ───────────── данные аккаунта ─────────────
 async def check_spam(c):
     async with c.conversation("SpamBot", timeout=30) as conv:
@@ -296,7 +327,7 @@ async def save_new(c, proxy, lang, label=None):
 
 # ───────────── Gemini ─────────────
 def clean_comment(t):
-    t = re.sub(r"^(комментарий|коментар|comment)\s*[:\-]\s*", "", t.strip(), flags=re.I)
+    t = re.sub(r"^(коммент\w*|комент\w*|відгук|ответ|відповідь|comment|reply)\s*[:\-–—]\s*", "", t.strip(), flags=re.I)
     t = re.sub(r"https?://\S+|t\.me/\S+|@\w+|#\w+", "", t)
     t = re.sub(r"[*_`>~]+", "", t); t = re.sub(r"\s+", " ", t).strip().strip("\"'«»“”").strip()
     if len(t) > 140:
@@ -305,15 +336,46 @@ def clean_comment(t):
     if t.endswith(".") and random.random() < 0.7: t = t[:-1]
     return t
 
+def post_lang(text):
+    """uk / ru / en — по буквам; нужен, чтобы комментарий был на языке поста."""
+    if re.search(r"[іїєґІЇЄҐ]", text): return "uk"
+    if re.search(r"[ыэъёЫЭЪЁ]", text): return "ru"
+    if re.search(r"[а-яА-Я]", text): return "ru"
+    return "en" if re.search(r"[A-Za-z]", text) else None
+
+LANG_NAME = {"uk": "українською", "ru": "по-русски", "en": "in English"}
+
+RU_ONLY = {"что", "это", "как", "они", "его", "она", "уже", "тоже", "только", "если", "будет", "будут", "есть", "нет", "вот",
+           "очень", "просто", "зачем", "почему", "когда", "эти", "лить", "воду", "быть", "можно", "надо", "тебя", "меня", "нас", "вас",
+           "всё", "все", "ещё", "или", "чтобы", "потому", "кто", "где", "тут", "здесь", "сейчас", "опять", "снова", "хотя", "даже"}
+UK_ONLY = {"що", "це", "вони", "його", "вона", "вже", "теж", "тільки", "якщо", "буде", "будуть", "є", "ні", "дуже", "просто", "навіщо",
+           "чому", "коли", "ці", "лити", "воду", "бути", "можна", "треба", "тебе", "мене", "нас", "вас", "все", "ще", "або", "щоб",
+           "тому", "хто", "де", "тут", "зараз", "знову", "хоча", "навіть", "мені", "тобі", "дякую", "привіт"}
+
+def lang_ok(lang, comment):
+    words = set(re.findall(r"[а-яіїєґё']+", comment.lower()))
+    if lang == "uk": return not re.search(r"[ыэъёЫЭЪЁ]", comment) and not (words & (RU_ONLY - UK_ONLY))
+    if lang == "ru": return not re.search(r"[іїєґІЇЄҐ]", comment) and not (words & (UK_ONLY - RU_ONLY))
+    if lang == "en": return not re.search(r"[а-яА-ЯіїєґІЇЄҐ]", comment)
+    return True
+
 async def gemini_comment(post_text, g):
-    """Комментарий через GeminiRouter (gemini_router.py): ранжирование моделей по скорости, хеджинг, ротация ключей."""
+    """Комментарий через GeminiRouter (gemini_router.py): ранжирование моделей по скорости, хеджинг, ротация ключей.
+    Язык ответа жёстко совпадает с языком поста (одна повторная попытка, иначе SKIP)."""
+    lang = post_lang(post_text)
+    hint = f"\nЯЗЫК ПОСТА: {LANG_NAME[lang]}. Комментарий ТОЛЬКО на этом же языке, без смешения языков." if lang else ""
     avoid = ("\nНе повторяй эти комментарии:\n- " + "\n- ".join(RECENT[-8:])) if RECENT else ""
-    raw, model = await gemini_router.router.generate(
-        g["prompt"], f"{avoid}\n\nПОСТ:\n{post_text[:1800]}",
-        temperature=float(g["temperature"]), max_tokens=1024, prefer=(g.get("model") or "").strip() or None)
-    if not raw or raw.upper().startswith("SKIP"): return "SKIP"
-    t = clean_comment(raw)
-    if len(t) < 3 or t in RECENT: return "SKIP"
+    for attempt in range(2):
+        raw, model = await gemini_router.router.generate(
+            g["prompt"], f"{avoid}{hint}\n\nПОСТ:\n{post_text[:1800]}",
+            temperature=float(g["temperature"]), max_tokens=1024, prefer=(g.get("model") or "").strip() or None)
+        if not raw or raw.upper().startswith("SKIP"): return "SKIP"
+        t = clean_comment(raw)
+        if len(t) < 3 or t in RECENT: return "SKIP"
+        if lang_ok(lang, t): break
+        hint += f"\nПОПЕРЕДНЯ СПРОБА БУЛА НЕ ТІЄЮ МОВОЮ. Напиши ще раз {LANG_NAME.get(lang, '')}."
+    else:
+        return "SKIP"
     RECENT.append(t); del RECENT[:-20]
     return t
 
@@ -374,9 +436,38 @@ async def plan_day(acc, plan):
     await log(acc["id"], "plan", f"день {d}: " + (", ".join(f"{k} {t.strftime('%H:%M')}" for t, k, _ in sorted(tasks, key=lambda x: x[0])) or "задач на сегодня нет"))
 
 
+async def plan_funnel_day(acc, plan):
+    """Фоновая активность аккаунта, который уже работает в боте: 0–2 лёгкие сессии в день в обычных зонах,
+    иногда выходной, комментарий не каждый день. Идёт через клиент бота (вторая сессия не открывается)."""
+    fa = plan["funnel_activity"]; ws = dict(acc["wstate"] or {}); now = kyiv_now(); today = now.date()
+    if not fa["enabled"] or ws.get("fa_off") or ws.get("fa_plan_date") == str(today): return
+    if acc["moved_at"] and (today - acc["moved_at"].astimezone(KYIV).date()).days < fa["start_after_days"]: return
+    if not CLIENT_PROVIDER or CLIENT_PROVIDER(acc) is None: return          # в боте ещё не поднят
+    if not acc["channels"]:
+        await auto_channels(acc["id"], quiet=True); acc = await get_acc(acc["id"])
+        if not acc["channels"]: return
+    ws["fa_plan_date"] = str(today); clocks = dict(ws.get("fa_clock") or {}); tasks = []
+    if random.random() >= fa["off_day_chance"]:
+        earliest = now + timedelta(minutes=random.randint(5, 25))
+        ahead = [z for z in plan["zones"] if zone_bounds(plan, z, today)[1] - earliest > timedelta(minutes=25)]
+        chosen = random.sample(ahead, min(random.randint(*fa["sessions"]), len(ahead)))
+        cz = random.choice(chosen) if chosen and random.random() < fa["comment_chance"] else None
+        taken = []
+        for z in chosen:
+            a, b = zone_bounds(plan, z, today)
+            t = pick_time(max(a, earliest), b, taken, plan["profile_gap_min"], clocks.get(z))
+            if t: taken.append(t); clocks[z] = t.hour * 60 + t.minute; tasks.append((t, z, z == cz))
+    ws["fa_clock"] = clocks
+    for t, z, c in tasks:
+        await pool.execute("insert into center_tasks(account_id,run_at,kind,payload) values($1,$2,'session',$3)",
+                           acc["id"], t, {"zone": z, "comment": c, "funnel": True})
+    await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
+    await log(acc["id"], "plan", "воронка, активность: " + (", ".join(f"{t.strftime('%H:%M')}" for t, _, _ in sorted(tasks)) or "сегодня выходной"))
+
+
 # ───────────── выполнение ─────────────
 async def do_session(c, acc, ws, plan, p):
-    d = day_index(acc); dc = plan["day_plan"].get(str(d)) or plan["day_plan"]["default"]
+    d = day_index(acc); dc = p.get("dc") or plan["day_plan"].get(str(d)) or plan["day_plan"]["default"]
     chans = acc["channels"] or []
     if not chans: raise RuntimeError("не заданы каналы для чтения")
     lo, hi = plan["channels_per_session"]
@@ -481,6 +572,11 @@ async def do_profile(c, acc, ws, kind):
 
 async def run_task(t, plan):
     acc = await get_acc(t["account_id"]); ws = dict(acc["wstate"] or {}); status, res = "done", "ok"
+    pl = dict(t["payload"] or {}); funnel = bool(pl.get("funnel"))
+    if funnel:                                          # лёгкая фоновая сессия для аккаунта в воронке
+        fa = plan["funnel_activity"]
+        pl["dc"] = {"zones": 1, "posts": fa["posts"], "react": fa["max_react"] > 0, "comment": True, "max_react": fa["max_react"]}
+        plan = {**plan, "react_ratio": fa["react_ratio"], "channels_per_session": [1, 2]}
     await pool.execute("update center_tasks set status='running' where id=$1", t["id"])
     pause = False
     try:
@@ -488,7 +584,7 @@ async def run_task(t, plan):
         else:
             async def job():
                 async with session_of(acc) as c:
-                    return await (do_session(c, acc, ws, plan, t["payload"]) if t["kind"] == "session" else do_profile(c, acc, ws, t["kind"]))
+                    return await (do_session(c, acc, ws, plan, pl) if t["kind"] == "session" else do_profile(c, acc, ws, t["kind"]))
             res = await asyncio.wait_for(job(), 900)
             ws["fails"] = 0
             await pool.execute("update center_accounts set last_seen_ok=now(), last_error=null where id=$1", acc["id"])
@@ -496,15 +592,21 @@ async def run_task(t, plan):
         ws["wait_until"] = time.time() + e.seconds + 60; status, res = "failed", f"FloodWait {e.seconds}с"
     except Exception as e:
         status, res = "failed", (repr(e) if str(e) == "" else f"{type(e).__name__}: {e}")[:300]
-        dead = isinstance(e, DEAD_ERRORS) or "мертва" in str(e)
-        if t["kind"] == "session" and not dead:
+        dead = (isinstance(e, DEAD_ERRORS) or "мертва" in str(e)) and not funnel   # судьбу аккаунта в воронке решает сам бот
+        if funnel and "ещё не поднят" in str(e): status, res = "missed", "аккаунт ещё не запущен в боте"
+        elif t["kind"] == "session" and not dead:
             ws["fails"] = ws.get("fails", 0) + 1
             pause = ws["fails"] >= 3                                  # 3 сбоя подряд — не долбим аккаунт дальше
-        await pool.execute("update center_accounts set last_error=$2, status=case when $3 then 'dead' else status end where id=$1", acc["id"], res, dead)
+        if not funnel:
+            await pool.execute("update center_accounts set last_error=$2, status=case when $3 then 'dead' else status end where id=$1", acc["id"], res, dead)
+    if pause and funnel: ws["fa_off"] = True
     await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
     await pool.execute("update center_tasks set status=$2, result=$3, done_at=now() where id=$1", t["id"], status, res)
     await log(acc["id"], "task" if status == "done" else "error", f"{t['kind']}: {res}")
-    if pause:
+    if pause and funnel:
+        await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", acc["id"])
+        await log(acc["id"], "error", "фоновая активность в воронке отключена для этого аккаунта: 3 неудачные сессии подряд (на бота это не влияет)")
+    elif pause:
         await pool.execute("update center_accounts set warmup_enabled=false where id=$1", acc["id"])
         await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", acc["id"])
         await log(acc["id"], "error", "прогрев поставлен на паузу: 3 неудачные сессии подряд. Проверь прокси/аккаунт и запусти снова")
@@ -517,10 +619,13 @@ async def runner_loop():
             for acc in await pool.fetch("select * from center_accounts where status='warming' and warmup_enabled and warmup_started_at is not null"):
                 try: await plan_day(acc, plan)
                 except Exception as e: logger.warning("plan_day %s: %r", acc["id"], e)
+            for acc in await pool.fetch("select * from center_accounts where status='working' and farm_enabled"):
+                try: await plan_funnel_day(acc, plan)
+                except Exception as e: logger.warning("plan_funnel_day %s: %r", acc["id"], e)
             await pool.execute("update center_tasks set status='missed', result='пропущено: время вышло (сервер спал?)' where status='pending' and run_at < now()-interval '45 minutes'")
             await pool.execute("update center_tasks set status='failed', result='завис' where status='running' and run_at < now()-interval '30 minutes'")
             t = await pool.fetchrow("""select t.* from center_tasks t join center_accounts a on a.id=t.account_id
-                where t.status='pending' and t.run_at<=now() and a.status='warming' and a.warmup_enabled order by t.run_at limit 1""")
+                where t.status='pending' and t.run_at<=now() and ((a.status='warming' and a.warmup_enabled) or (a.status='working' and a.farm_enabled and (t.payload->>'funnel')='true')) order by t.run_at limit 1""")
             if t:
                 await run_task(t, plan); await asyncio.sleep(random.uniform(20, 90)); continue   # аккаунты строго по очереди
             if time.time() - last_clean > 120:
