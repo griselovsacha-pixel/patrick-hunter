@@ -66,7 +66,10 @@ const ZN={morning:'утро',day:'день',evening:'вечер'};
 const PF={name:'имя',username:'юзернейм',avatar:'аватарка',bio:'описание'};
 const TK={session:'Сессия (чтение, реакции)',p_name:'Профиль: имя',p_username:'Профиль: юзернейм',p_avatar:'Профиль: аватарка',p_bio:'Профиль: описание'};
 const TS={pending:['ожидает','mu'],running:['идёт…','warn'],done:['готово','ok'],failed:['ошибка','bad'],missed:['пропущено','warn']};
-let SET=null,accs=[],view='overview',sel=null,sub='info',poll=null,PP={};
+let SET=null,accs=[],view='overview',sel=null,sub='info',poll=null,PP={},ASV={};
+/* автосохранение: любое изменение поля пишется в БД (id аккаунта запоминается при привязке, а не при срабатывании) */
+function autosave(root,bodyFn){const id=sel;root.querySelectorAll('input:not([type=file]),textarea,select').forEach(el=>el.addEventListener('change',()=>{
+  const body=bodyFn();clearTimeout(ASV[id]);ASV[id]=setTimeout(async()=>{const r=await run(()=>patch('/'+id,body));if(r&&r.id){const i=accs.findIndex(x=>x.id===r.id);if(i>=0)accs[i]={...accs[i],...r};drawSide();toast('✓ Сохранено')}},150)}))}
 
 function toast(t){const e=$('#toast');e.textContent=t;e.style.display='block';clearTimeout(toast.t);toast.t=setTimeout(()=>e.style.display='none',4500)}
 async function api(path,opt={}){
@@ -112,10 +115,10 @@ async function quick(id,act){await run(()=>act==='funnel'?post(`/${id}/funnel`):
 function overview(m){
   const days=SET?.plan.days||7,n=s=>accs.filter(a=>a.status===s).length,
    stat=(v,l,c='')=>`<div class="card stat"><div class="sv ${c}">${v}</div><div class="mu">${l}</div></div>`;
-  const act=a=>a.status==='new'?`<button class="sm pri" onclick="event.stopPropagation();quick(${a.id},'start')">▶ Прогрев</button>`:a.status==='ready'?`<button class="sm pri" onclick="event.stopPropagation();goFunnel(${a.id})">В воронку →</button>`:'';
+  const act=a=>a.status==='new'?`<button class="sm pri" onclick="event.stopPropagation();quick(${a.id},'start')">▶ Прогрев</button>`:a.status==='ready'?`<button class="sm pri" onclick="event.stopPropagation();goFunnel(${a.id})">В воронку →</button>`:a.status==='warming'&&!a.warmup_enabled?`<button class="sm pri" onclick="event.stopPropagation();quick(${a.id},'start')">▶ Продолжить</button>`:'';
   const row=a=>`<tr class="click" onclick="go('acc',${a.id})"><td><div class="row" style="flex-wrap:nowrap">${avatar(a)}<div>${esc(name(a))}<div class="mu">${a.username?'@'+esc(a.username):''} ${a.tg_id||''}</div></div></div></td>
    <td><span class="tag" style="color:${ST[a.status]?.[1]}">${ST[a.status]?.[0]}</span></td><td style="min-width:150px">${progress(a,days)}</td>
-   <td>${a.next_at&&a.status==='warming'&&a.warmup_enabled?fdt(a.next_at):'<span class="mu">—</span>'}</td><td>${spamTag(a)}</td><td>${waitTag(a)}</td><td>${proxyTag(a)}</td><td>${a.has_2fa==null?'—':a.has_2fa?'есть':'нет'}</td><td>${act(a)}</td></tr>`;
+   <td>${a.next_at&&((a.status==='warming'&&a.warmup_enabled)||a.status==='working')?fdt(a.next_at):'<span class="mu">—</span>'}</td><td>${spamTag(a)}</td><td>${waitTag(a)}</td><td>${proxyTag(a)}</td><td>${a.has_2fa==null?'—':a.has_2fa?'есть':'нет'}</td><td>${act(a)}</td></tr>`;
   const tbl=l=>`<div class="card" style="padding:0;overflow:auto"><table><tr><th>Аккаунт</th><th>Статус</th><th>Прогресс</th><th>След. задача (Киев)</th><th>Спамблок</th><th>Flood</th><th>Прокси</th><th>2FA</th><th></th></tr>${l.map(row).join('')||'<tr><td colspan=9 class="mu">Пусто</td></tr>'}</table></div>`;
   m.innerHTML=`<h2>Сводка</h2><div class="stats">${stat(n('new'),'новых')}${stat(n('warming'),'греются','warn')}${stat(n('ready'),'готовы к воронке','ok')}${stat(n('working'),'в воронке')}
    ${stat(accs.filter(a=>a.spam_status==='limited').length,'со спамблоком','bad')}${stat(accs.reduce((x,a)=>x+(+a.comments_total||0),0),'комментариев всего')}</div>
@@ -128,7 +131,9 @@ async function bulk(spam){for(const a of accs.filter(a=>a.status!=='dead')){toas
 let LOGIN={};
 function add(m){
   m.innerHTML=`<h2>Добавить аккаунт</h2><div class="card"><div class="grid"><div>${field('a_proxy','Прокси (необязательно)','','text','placeholder="socks5://user:pass@host:port"')}</div>
-  <div><label>Язык аккаунта</label><select id="a_lang"><option>ru</option><option>uk</option><option>en</option></select></div></div></div>
+  <div><label>Язык аккаунта</label><select id="a_lang"><option>ru</option><option>uk</option><option>en</option></select></div>
+   <div>${field('a_label','Название (необязательно)','')}</div><div>${field('a_reg','Дата регистрации в Telegram (от продавца)','','date')}</div></div>
+   <label>Заметки (где куплен, когда, у кого)</label><textarea id="a_notes" style="min-height:56px"></textarea></div>
   <div class="grid" style="margin-top:14px">
    <div class="card"><b>По номеру и коду</b>${field('ph','Номер','','text','placeholder="+380…"')}
     <div class="row" style="margin-top:8px"><button class="pri" onclick="sendPhone()">Получить код</button></div>
@@ -139,9 +144,9 @@ function add(m){
     <label>Файл</label><input type="file" id="file" accept=".zip,.session"><label>…или строка сессии</label><textarea id="sess" style="min-height:56px"></textarea>
     <div class="grid">${field('imp_api','api_id сессии (если знаешь)','','number')}${field('imp_hash','api_hash','')}</div>
     <div class="mu" style="margin-top:4px">Если у продавца есть .json с app_id/app_hash — впиши: аккаунт лучше заходить с теми же параметрами, с которыми его создали. Для tdata не нужно.</div>
-    ${field('lbl','Название (необязательно)','')}<div class="row" style="margin-top:8px"><button class="pri" onclick="doImport()">Импортировать</button></div></div></div>
+    <div class="row" style="margin-top:8px"><button class="pri" onclick="doImport()">Импортировать</button></div></div></div>
   <div id="pwBox" class="card" style="display:none;margin-top:14px"><b>Нужен пароль 2FA</b><div class="row" style="margin-top:8px"><input id="pw" type="password"><button class="pri" onclick="sendPw()">Подтвердить</button></div></div>`}
-const ctx=()=>({proxy:$('#a_proxy').value.trim()||null,lang:$('#a_lang').value});
+const ctx=()=>({proxy:$('#a_proxy').value.trim()||null,lang:$('#a_lang').value,label:$('#a_label').value.trim(),registered_at:$('#a_reg').value,notes:$('#a_notes').value.trim()});
 async function added(r){if(!r?.id)return;toast('Аккаунт добавлен');sel=r.id;sub='info';await load();go('acc',r.id)}
 async function sendPhone(){const r=await run(()=>post('/login/phone',{phone:$('#ph').value,...ctx()}),'Код отправлен');if(r){LOGIN.token=r.token;$('#codeBox').style.display='block'}}
 async function sendCode(){const r=await run(()=>post('/login/code',{token:LOGIN.token,code:$('#code').value}));if(r?.need_password)$('#pwBox').style.display='block';else added(r)}
@@ -151,7 +156,7 @@ async function startQR(){const r=await run(()=>post('/login/qr',ctx()));if(!r)re
   clearInterval(poll);poll=setInterval(async()=>{try{const p=await api('/login/qr/poll?token='+LOGIN.token);
    if(p.waiting)paint(p.url);else{clearInterval(poll);if(p.need_password)$('#pwBox').style.display='block';else added(p)}}catch(e){clearInterval(poll);toast('QR: '+e.message)}},2500)}
 async function doImport(){const c=ctx(),file=$('#file').files[0];toast('Импортирую…');
-  const meta={proxy:c.proxy||'',lang:c.lang,label:$('#lbl').value,api_id:$('#imp_api').value,api_hash:$('#imp_hash').value};
+  const meta={proxy:c.proxy||'',lang:c.lang,label:c.label,registered_at:c.registered_at,notes:c.notes,api_id:$('#imp_api').value,api_hash:$('#imp_hash').value};
   if(file)added(await run(()=>api('/import/file?'+new URLSearchParams(meta),{method:'POST',body:file,headers:{'X-Filename':encodeURIComponent(file.name),'Content-Type':'application/octet-stream'}})));
   else added(await run(()=>api('/import',{method:'POST',body:JSON.stringify({...meta,session:$('#sess').value})})))}
 
@@ -164,7 +169,10 @@ function acc(m){const a=A();if(!a){m.innerHTML='<p class="mu">Выбери ак�
    ${inF?'':`<button class="pri" onclick="toFunnel()">В основную воронку →</button>`}</div></div>
    ${a.last_error?`<p class="bad">Последняя ошибка: ${esc(a.last_error)}</p>`:''}
    <div class="tabs">${[['info','Обзор'],['profile','Профиль'],['warm','Прогрев'],['access','Прокси и доступ'],['logs','Логи']].map(([k,t])=>`<button class="${sub===k?'on':''}" onclick="sub='${k}';draw()">${t}</button>`).join('')}</div><div id="sub"></div>`;
-  ({info:tInfo,profile:tProfile,warm:tWarm,access:tAccess,logs:tLogs}[sub])(a,$('#sub'))}
+  const _t=({info:tInfo,profile:tProfile,warm:tWarm,access:tAccess,logs:tLogs}[sub])(a,$('#sub'));
+  if(sub==='info')autosave($('#sub .card:last-child'),infoBody);
+  if(sub==='profile')autosave($('#sub'),profileBody);
+  if(sub==='access')autosave($('#sub .card:last-child'),()=>({status:$('#p_st').value}))}
 async function doRefresh(id,spam){toast('Подключаюсь…');await run(()=>post(`/${id}/refresh?spam=${spam}`),'Обновлено');load()}
 async function toFunnel(){goFunnel(sel)}
 async function goFunnel(id){const a=accs.find(x=>x.id===id),d=SET.plan.funnel_days,notes=[];
@@ -181,7 +189,8 @@ function tInfo(a,e){e.innerHTML=`<div class="grid"><div class="card"><dl class="
   <div class="card">${field('f_label','Название',a.label||'')}<label>Язык</label><select id="f_lang">${['ru','uk','en'].map(l=>`<option ${a.lang===l?'selected':''}>${l}</option>`).join('')}</select>
   ${field('f_country','Страна',a.country||'')}${field('f_reg','Дата регистрации в Telegram (от продавца)',(a.registered_at||'').slice(0,10),'date')}
   <label>Заметки</label><textarea id="f_notes">${esc(a.notes)}</textarea><div class="row" style="margin-top:10px"><button class="pri" onclick="saveInfo()">Сохранить</button></div></div></div>`}
-async function saveInfo(){await run(()=>patch('/'+sel,{label:$('#f_label').value,lang:$('#f_lang').value,country:$('#f_country').value,registered_at:$('#f_reg').value,notes:$('#f_notes').value}),'Сохранено');load()}
+const infoBody=()=>({label:$('#f_label').value,lang:$('#f_lang').value,country:$('#f_country').value,registered_at:$('#f_reg').value,notes:$('#f_notes').value});
+async function saveInfo(){await run(()=>patch('/'+sel,infoBody()),'Сохранено');load()}
 
 /* ── профиль (будущий) ── */
 function tProfile(a,e){PP={...(a.profile_plan||{})};const done=a.wstate?.profile_done||[],P=SET.plan;
@@ -195,16 +204,17 @@ function tProfile(a,e){PP={...(a.profile_plan||{})};const done=a.wstate?.profile
    <div class="row" style="justify-content:space-between;margin-top:14px"><b>Описание</b><span>${st('bio')}</span></div><textarea id="pp_bio" maxlength="70" style="min-height:60px">${esc(PP.bio||'')}</textarea><div class="mu">до 70 символов</div></div></div>
   <div class="row" style="margin-top:14px"><button class="pri" onclick="saveProfile()">Сохранить профиль</button></div>`}
 function pickAvatar(inp){const f=inp.files[0];if(!f)return;const img=new Image();img.onload=()=>{const s=Math.min(img.width,img.height),cv=document.createElement('canvas');cv.width=cv.height=640;
-  cv.getContext('2d').drawImage(img,(img.width-s)/2,(img.height-s)/2,s,s,0,0,640,640);PP.avatar=cv.toDataURL('image/jpeg',.88);$('#pp_av').src=PP.avatar};img.src=URL.createObjectURL(f)}
+  cv.getContext('2d').drawImage(img,(img.width-s)/2,(img.height-s)/2,s,s,0,0,640,640);PP.avatar=cv.toDataURL('image/jpeg',.88);$('#pp_av').src=PP.avatar;const id=sel;run(()=>patch('/'+id,profileBody()),'Аватарка сохранена')};img.src=URL.createObjectURL(f)}
 async function chkUn(){const u=$('#pp_un').value.trim();if(!u)return;$('#un_res').textContent='проверяю…';try{const r=await post(`/${sel}/check-username`,{username:u});$('#un_res').innerHTML=r.free?'<span class="ok">свободен</span>':'<span class="bad">занят</span>'}catch(e){$('#un_res').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}}
-async function saveProfile(){await run(()=>patch('/'+sel,{profile_plan:{first_name:$('#pp_fn').value.trim(),last_name:$('#pp_ln').value.trim(),username:$('#pp_un').value.trim(),bio:$('#pp_bio').value.trim(),avatar:PP.avatar||null}}),'Профиль сохранён');load()}
+const profileBody=()=>({profile_plan:{first_name:$('#pp_fn').value.trim(),last_name:$('#pp_ln').value.trim(),username:$('#pp_un').value.trim(),bio:$('#pp_bio').value.trim(),avatar:PP.avatar||null}});
+async function saveProfile(){await run(()=>patch('/'+sel,profileBody()),'Профиль сохранён');load()}
 
 /* ── прогрев ── */
 async function tWarm(a,e){const P=SET.plan,on=a.warmup_enabled;
   const ch=(a.channels||[]);
   const strip=Array.from({length:P.days},(_,i)=>`<i class="${a.status==='ready'||a.status==='working'||i+1<(a.day||0)?'d':i+1===a.day&&a.status==='warming'?'c':''}"></i>`).join('');
   e.innerHTML=`${a.spam_status==='limited'?'<div class="banner">На аккаунте спамблок: комментарии отключены, остальное (чтение, реакции, профиль) работает.</div>':''}
-  <div class="card"><div class="row"><b>${on?`Идёт: день ${a.day} из ${P.days}`:a.status==='ready'?'Прогрев завершён — можно в воронку':a.status==='working'?(SET.plan.funnel_activity.enabled?'Аккаунт в воронке: центр лишь иногда читает каналы и ставит реакции (фоновая активность)':'Аккаунт в воронке, центр его не трогает'):'Прогрев не запущен'}</b>
+  <div class="card"><div class="row"><b>${on?`Идёт: день ${a.day} из ${P.days}`:a.status==='warming'?`На паузе: день ${a.day} из ${P.days}`:a.status==='ready'?'Прогрев завершён — можно в воронку':a.status==='working'?(SET.plan.funnel_activity.enabled?'Аккаунт в воронке: центр лишь иногда читает каналы и ставит реакции (фоновая активность)':'Аккаунт в воронке, центр его не трогает'):'Прогрев не запущен'}</b>
    <span style="margin-left:auto" class="row"><button class="pri" onclick="warm('start')" ${a.status==='working'?'disabled':''}>Запустить</button><button onclick="warm('stop')">Пауза</button>
    <button onclick="warm('replan')">Пересоставить сегодня</button><button onclick="warm('next')">Ближайшую задачу сейчас</button><button class="dng" onclick="if(confirm('Начать прогрев заново с дня 1?'))warm('reset')">С нуля</button></span></div>
    <div class="days">${strip}</div><p class="mu" style="margin:8px 0 0">${a.status==='warming'?`Сегодня выполнено сессий: ${a.today_done} из ${a.today_total}. `:''}День 1 — только чтение, день 2 — мягко, 3+ — полный план. Время задач каждый день случайное в пределах зон (по Киеву).</p></div>
@@ -212,12 +222,14 @@ async function tWarm(a,e){const P=SET.plan,on=a.warmup_enabled;
    <textarea id="w_ch" style="min-height:120px">${esc(ch.join('\n'))}</textarea><div class="row" style="margin-top:8px"><button class="pri" onclick="saveCh()">Сохранить каналы</button><button onclick="autoCh()">Подобрать 5 из пула</button><button onclick="chkCh()">Проверить каналы</button></div><div id="ch_res" class="mu" style="margin-top:8px"></div>
    <div class="mu" style="margin-top:6px">Лучше разные наборы на разных аккаунтах — одинаковые посты у всех твинков выглядят как стая.</div></div>
   <h3>Расписание</h3><div id="sched" class="card mu">Загрузка…</div>`;
+  bindCh();
   const t=await run(()=>api(`/${a.id}/tasks`))||[],by={};t.forEach(x=>(by[fday(x.run_at)]??=[]).push(x));
   $('#sched').classList.remove('mu');
   $('#sched').innerHTML=Object.keys(by).map(d=>`<b>${d}</b><table style="margin:6px 0 14px">${by[d].sort((x,y)=>new Date(x.run_at)-new Date(y.run_at)).map(x=>`<tr><td style="width:70px">${ftm(x.run_at)}</td>
    <td>${TK[x.kind]||x.kind} <span class="mu">${x.payload?.zone?'· '+ZN[x.payload.zone]:''}${x.payload?.comment?' · с комментарием':''}</span></td><td class="${TS[x.status][1]}" style="width:90px">${TS[x.status][0]}</td><td class="mu">${esc(x.result||'')}</td></tr>`).join('')}</table>`).join('')||'<span class="mu">Задач пока нет. Нажми «Запустить» — расписание составится автоматически.</span>'}
 async function warm(act){await run(()=>post(`/${sel}/warmup/${act}`),{start:'Прогрев запущен',stop:'Пауза',replan:'Расписание на сегодня пересоставится в течение минуты',next:'Ближайшая задача начнётся в течение минуты',reset:'Начато заново'}[act]);await load()}
 async function saveCh(){const r=await run(()=>patch('/'+sel,{channels:lines('#w_ch')}),'Каналы сохранены');if(r&&r.channels.length!==5)toast('Сохранено, но каналов '+r.channels.length+' из 5');load()}
+function bindCh(){const t=$('#w_ch');if(!t)return;const id=sel;t.addEventListener('change',async()=>{const r=await run(()=>patch('/'+id,{channels:lines('#w_ch')}));if(r&&r.id===id){const i=accs.findIndex(x=>x.id===id);if(i>=0)accs[i]={...accs[i],...r};t.value=(r.channels||[]).join('\n');toast(r.channels.length===5?'✓ Каналы сохранены':'✓ Сохранено, но каналов '+r.channels.length+' из 5')}})}
 async function chkCh(){const e=$('#ch_res');e.textContent='Проверяю через аккаунт… (до минуты)';
   try{const r=await post(`/${sel}/channels/check`);e.innerHTML=r.map(x=>x.ok?`<div><span class="ok">✓</span> ${esc(x.ch)} — ${esc(x.title)}${x.members?', '+x.members+' подп.':''} · ${x.comments?'комментарии есть':'<span class="warn">комментариев нет</span>'}</div>`:`<div><span class="bad">✗</span> ${esc(x.ch)} — ${esc(x.err)}</div>`).join('')||'Каналы не заданы'}catch(e2){e.innerHTML='<span class="bad">'+esc(e2.message)+'</span>'}}
 async function autoCh(){await run(()=>post(`/${sel}/channels/auto`),'Выбраны 5 случайных');load()}
@@ -226,9 +238,9 @@ async function autoCh(){await run(()=>post(`/${sel}/channels/auto`),'Выбра�
 function tAccess(a,e){e.innerHTML=`<div class="grid"><div class="card">${field('p_proxy','Прокси',a.proxy||'','text','placeholder="socks5://user:pass@host:port"')}
   <label class="chk"><input type="checkbox" id="p_on" ${a.proxy_on?'checked':''}>Использовать прокси (выкл — IP сервера)</label><div>Статус: ${proxyTag(a)}</div>
   <div class="row" style="margin-top:10px"><button class="pri" onclick="saveProxy()">Сохранить и проверить</button></div></div>
-  <div class="card"><label>Статус аккаунта</label><select id="p_st">${Object.keys(ST).map(k=>`<option value="${k}" ${a.status===k?'selected':''}>${ST[k][0]}</option>`).join('')}</select>
+  <div class="card"><label>Статус аккаунта</label><select id="p_st">${Object.keys(ST).filter(k=>k===a.status||!['working','warming'].includes(k)).map(k=>`<option value="${k}" ${a.status===k?'selected':''}>${ST[k][0]}</option>`).join('')}</select>
   ${a.moved_at?`<p class="mu">В воронке с ${fdt(a.moved_at)}${a.funnel_warmup_until?', обычный прогрев воронки до '+fdt(a.funnel_warmup_until):''}</p>`:''}
-  <div class="row" style="margin-top:10px"><button class="pri" onclick="saveAccess()">Сохранить</button><button class="dng" onclick="del()">Удалить аккаунт</button></div></div></div>`}
+  <p class="mu" style="margin:6px 0 0">Смена статуса применяется сразу. Вывод аккаунта из воронки («в воронке» → другой статус) останавливает его в боте в течение минуты.</p><div class="row" style="margin-top:10px"><button class="pri" onclick="saveAccess()">Сохранить</button><button class="dng" onclick="del()">Удалить аккаунт</button></div></div></div>`}
 async function saveProxy(){await run(()=>patch('/'+sel,{proxy:$('#p_proxy').value.trim(),proxy_on:$('#p_on').checked}));await doRefresh(sel,0)}
 async function saveAccess(){await run(()=>patch('/'+sel,{status:$('#p_st').value}),'Сохранено');load()}
 async function del(){if(!confirm('Удалить аккаунт и его сессию из центра?'))return;await run(()=>api('/'+sel,{method:'DELETE'}),'Удалён');sel=null;view='overview';load()}
@@ -273,5 +285,6 @@ async function saveSettings(){const P={days:num('#p_days'),zones:{},day_plan:{},
   for(const k of ['1','2','default'])P.day_plan[k]={zones:num(`#d_${k}_z`),posts:[num(`#d_${k}_p0`),num(`#d_${k}_p1`)],react:$(`#d_${k}_r`).checked,max_react:num(`#d_${k}_mr`),comment:$(`#d_${k}_c`).checked};
   for(const f in PF){P.profile_days[f]=num('#pd_'+f);P.profile_zones[f]=$('#pz_'+f).value}
   const x=await run(()=>api('/settings',{method:'PUT',body:JSON.stringify({plan:P,gemini:gemForm()})}),'Сохранено');if(x){SET=x;draw()}}
+setInterval(()=>{if(document.hidden)return;if(view==='overview')run(()=>api('')).then(r=>{if(r&&view==='overview'){accs=r;drawSide();draw()}});},30000);
 load();
 </script></body></html>
