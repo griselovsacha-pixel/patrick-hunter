@@ -204,7 +204,7 @@ async function tWarm(a,e){const P=SET.plan,on=a.warmup_enabled;
   const ch=(a.channels||[]);
   const strip=Array.from({length:P.days},(_,i)=>`<i class="${a.status==='ready'||a.status==='working'||i+1<(a.day||0)?'d':i+1===a.day&&a.status==='warming'?'c':''}"></i>`).join('');
   e.innerHTML=`${a.spam_status==='limited'?'<div class="banner">На аккаунте спамблок: комментарии отключены, остальное (чтение, реакции, профиль) работает.</div>':''}
-  <div class="card"><div class="row"><b>${on?`Идёт: день ${a.day} из ${P.days}`:a.status==='ready'?'Прогрев завершён — можно в воронку':a.status==='working'?'Аккаунт в воронке, центр его не трогает':'Прогрев не запущен'}</b>
+  <div class="card"><div class="row"><b>${on?`Идёт: день ${a.day} из ${P.days}`:a.status==='ready'?'Прогрев завершён — можно в воронку':a.status==='working'?(SET.plan.funnel_activity.enabled?'Аккаунт в воронке: центр лишь иногда читает каналы и ставит реакции (фоновая активность)':'Аккаунт в воронке, центр его не трогает'):'Прогрев не запущен'}</b>
    <span style="margin-left:auto" class="row"><button class="pri" onclick="warm('start')" ${a.status==='working'?'disabled':''}>Запустить</button><button onclick="warm('stop')">Пауза</button>
    <button onclick="warm('replan')">Пересоставить сегодня</button><button onclick="warm('next')">Ближайшую задачу сейчас</button><button class="dng" onclick="if(confirm('Начать прогрев заново с дня 1?'))warm('reset')">С нуля</button></span></div>
    <div class="days">${strip}</div><p class="mu" style="margin:8px 0 0">${a.status==='warming'?`Сегодня выполнено сессий: ${a.today_done} из ${a.today_total}. `:''}День 1 — только чтение, день 2 — мягко, 3+ — полный план. Время задач каждый день случайное в пределах зон (по Киеву).</p></div>
@@ -250,6 +250,13 @@ function settings(m){
    ${field('p_ratio','Доля постов с реакцией (0.55: 4 поста→2, 7→4)',P.react_ratio,'number','step="0.05"')}${field('p_skip','Шанс пропустить сессию с 3 дня, %',Math.round(P.skip_chance*100),'number')}</div></div>
   <h3>Профиль (ник, юзернейм, аватарка, описание)</h3><div class="card"><div class="grid">${Object.keys(PF).map(f=>`<div><label>${PF[f]}: день и зона</label><div class="row"><input type="number" class="num" id="pd_${f}" value="${P.profile_days[f]}">${zsel('pz_'+f,P.profile_zones[f])}</div></div>`).join('')}
    ${field('p_gap','Минимум минут между любыми действиями аккаунта',P.profile_gap_min,'number')}${field('p_fun','Обычный прогрев в воронке, дней',P.funnel_days,'number')}</div></div>
+  <h3>Активность аккаунтов в воронке</h3><div class="card"><p class="mu" style="margin:0 0 8px">Чтобы аккаунт в боте не выглядел «только ботом»: иногда читает каналы, ставит реакции, редко комментирует. Идёт через сессию бота, в те же зоны времени. Каналы берутся из карточки аккаунта.</p>
+   <label class="chk"><input type="checkbox" id="fa_en" ${P.funnel_activity.enabled?'checked':''}>Включить фоновую активность аккаунтов в воронке</label>
+   <div class="grid">${field('fa_after','Начинать через N дней после переноса',P.funnel_activity.start_after_days,'number')}${field('fa_off','Шанс выходного дня, %',Math.round(P.funnel_activity.off_day_chance*100),'number')}
+   ${field('fa_s0','Сессий в день, от',P.funnel_activity.sessions[0],'number')}${field('fa_s1','Сессий в день, до',P.funnel_activity.sessions[1],'number')}
+   ${field('fa_p0','Постов за сессию, от',P.funnel_activity.posts[0],'number')}${field('fa_p1','Постов за сессию, до',P.funnel_activity.posts[1],'number')}
+   ${field('fa_mr','Макс. реакций за сессию',P.funnel_activity.max_react,'number')}${field('fa_rr','Доля постов с реакцией (0–1)',P.funnel_activity.react_ratio,'number','step="0.05"')}
+   ${field('fa_cc','Шанс комментария в день, %',Math.round(P.funnel_activity.comment_chance*100),'number')}</div></div>
   <h3>Общий пул каналов</h3><div class="card"><label>Юзернеймы, по одному в строке. Из него «Запустить» берёт 5 случайных каналов аккаунту, у которого каналы не заданы.</label><textarea id="p_pool" style="min-height:130px">${esc(P.channel_pool.join('\n'))}</textarea>
    <label>Реакции (повтор в списке = больший вес)</label><textarea id="p_react" style="min-height:60px">${esc(P.reactions.join('\n'))}</textarea></div>
   <h3>Gemini: комментарии</h3><div class="card"><p style="margin:0 0 8px">${SET.gemini_key_set?'<span class="ok">Ключ найден</span>':'<span class="bad">Ключ не задан</span> — добавь GEMINI_API_KEY (или несколько через запятую в GEMINI_API_KEYS) в Render'}</p>
@@ -261,7 +268,7 @@ function settings(m){
 const gemForm=()=>({enabled:$('#g_en').checked,model:$('#g_model').value.trim(),temperature:+$('#g_temp').value,prompt:$('#g_prompt').value});
 async function testGem(){$('#g_out').textContent='Генерирую…';try{const r=await post('/gemini/test',{text:$('#g_test').value,gemini:gemForm()});$('#g_out').innerHTML='<b style="color:var(--tx)">'+esc(r.text)+'</b>'}catch(e){$('#g_out').innerHTML='<span class="bad">'+esc(e.message)+'</span>'}}
 async function saveSettings(){const P={days:num('#p_days'),zones:{},day_plan:{},channels_per_session:[num('#p_c0'),num('#p_c1')],react_ratio:num('#p_ratio'),skip_chance:num('#p_skip')/100,
-  profile_days:{},profile_zones:{},profile_gap_min:num('#p_gap'),funnel_days:num('#p_fun'),channel_pool:lines('#p_pool'),reactions:lines('#p_react')};
+  profile_days:{},profile_zones:{},profile_gap_min:num('#p_gap'),funnel_days:num('#p_fun'),funnel_activity:{enabled:$('#fa_en').checked,start_after_days:num('#fa_after'),off_day_chance:num('#fa_off')/100,sessions:[num('#fa_s0'),num('#fa_s1')],posts:[num('#fa_p0'),num('#fa_p1')],max_react:num('#fa_mr'),react_ratio:num('#fa_rr'),comment_chance:num('#fa_cc')/100},channel_pool:lines('#p_pool'),reactions:lines('#p_react')};
   for(const z in ZN)P.zones[z]=[num(`#z_${z}0`),num(`#z_${z}1`)];
   for(const k of ['1','2','default'])P.day_plan[k]={zones:num(`#d_${k}_z`),posts:[num(`#d_${k}_p0`),num(`#d_${k}_p1`)],react:$(`#d_${k}_r`).checked,max_react:num(`#d_${k}_mr`),comment:$(`#d_${k}_c`).checked};
   for(const f in PF){P.profile_days[f]=num('#pd_'+f);P.profile_zones[f]=$('#pz_'+f).value}
