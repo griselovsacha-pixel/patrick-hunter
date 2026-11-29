@@ -2111,6 +2111,7 @@ function warmupPanel(a) {
             <label class="inline-f">Дней <input class="kn-search" type="number" min="1" max="${cur === "ultra" ? 90 : 60}" value="${days}" id="wdays-${n}"></label>
             <button class="kn-btn kn-primary" data-wstart="${n}" ${a.dead ? "disabled" : ""}>${w.enabled && w.active ? "Начать заново" : "Запустить прогрев"}</button>
             ${w.enabled ? `<button class="kn-btn" data-wstop="${n}">Выключить</button>` : ""}
+            <button class="kn-btn" data-ai-setup="${n}" ${a.dead ? "disabled" : ""}>✨ ИИ-настройка</button>
         </div>
         <p class="hint">Промокоды и чеки ловятся и во время прогрева (в ультра — с дневным лимитом). Применяется сразу.</p>`;
 }
@@ -2188,6 +2189,8 @@ function bindControlPanels() {
         b.disabled = true;
         ctlAction(() => postJson(`/api/admin/protection/clear?account=${b.dataset.pclear}`), "КД и штраф сброшены");
     });
+    document.querySelectorAll("#ctl-list [data-ai-setup]").forEach(b => b.onclick = () =>
+        window.PHAssistant && PHAssistant.openSetup({ target: "funnel", account: Number(b.dataset.aiSetup) }));
     document.querySelectorAll("#ctl-list [data-wstop]").forEach(b => b.onclick = () => {
         b.disabled = true;
         ctlAction(() => postJson("/api/admin/warmup", { account: Number(b.dataset.wstop), days: 0 }), "Прогрев выключен");
