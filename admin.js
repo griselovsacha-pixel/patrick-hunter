@@ -1745,9 +1745,21 @@ function accountCard(a, titles) {
         funnelCell = kv("В воронке с", escapeHtml(formatDate(i.funnel_since)), escapeHtml(sub));
     }
 
+    // Фоновая активность «Центра аккаунтов» в воронке: чтение каналов, реакции, комментарии
+    let actCell = "";
+    const ca = i.center_activity;
+    if (ca) {
+        const state = !ca.enabled ? "выключена" : ca.paused ? "на паузе" : ca.starts_in_days > 0 ? `старт через ${ca.starts_in_days} дн.` : "включена";
+        const parts = [`сегодня ${ca.today_done} из ${ca.today_done + ca.today_pending} сессий`, `комментариев всего ${ca.comments_total}`];
+        if (ca.next_run) parts.push("след. сессия " + formatDate(ca.next_run));
+        if (ca.last_comment) parts.push("последний: «" + ca.last_comment + "»");
+        actCell = kv("Активность центра", escapeHtml(state), escapeHtml(parts.join(" · ")));
+    }
+
     const cells = [
         kv("Запущен", started, escapeHtml(startedSub)),
         funnelCell,
+        actCell,
         kv("Баланс", i.balance != null && a.ready ? formatStars(i.balance) + " ★" : "—",
             i.friends != null ? `друзей ${i.friends}${typeof i.activated === "number" ? ` · активировали ${i.activated}` : ""}` : ""),
         kv("Выведено", i.withdrawn_stars != null ? formatStars(i.withdrawn_stars) + " ★" : "—",
