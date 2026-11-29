@@ -122,8 +122,9 @@ function overview(m){
   const tbl=l=>`<div class="card" style="padding:0;overflow:auto"><table><tr><th>Аккаунт</th><th>Статус</th><th>Прогресс</th><th>След. задача (Киев)</th><th>Спамблок</th><th>Flood</th><th>Прокси</th><th>2FA</th><th></th></tr>${l.map(row).join('')||'<tr><td colspan=9 class="mu">Пусто</td></tr>'}</table></div>`;
   m.innerHTML=`<h2>Сводка</h2><div class="stats">${stat(n('new'),'новых')}${stat(n('warming'),'греются','warn')}${stat(n('ready'),'готовы к воронке','ok')}${stat(n('working'),'в воронке')}
    ${stat(accs.filter(a=>a.spam_status==='limited').length,'со спамблоком','bad')}${stat(accs.reduce((x,a)=>x+(+a.comments_total||0),0),'комментариев всего')}</div>
-   <div class="row" style="margin:14px 0"><button class="pri" onclick="bulkStart()" ${n('new')?'':'disabled'}>▶ Запустить прогрев всем новым (${n('new')})</button><button onclick="bulk(false)">Обновить все</button><button onclick="bulk(true)">Обновить + спамблок</button></div>
+   <div class="row" style="margin:14px 0"><button class="pri" onclick="bulkStart()" ${n('new')?'':'disabled'}>▶ Запустить прогрев всем новым (${n('new')})</button><button onclick="runMonitor2()">Проверить живость всех</button><button onclick="bulk(false)">Обновить все</button><button onclick="bulk(true)">Обновить + спамблок</button></div>
    <h3>Подготовка</h3>${tbl(accs.filter(a=>a.status!=='working'))}<h3>В воронке</h3>${tbl(accs.filter(a=>a.status==='working'))}`}
+async function runMonitor2(){await run(()=>post('/monitor/run'),'Проверка запущена — итог придёт в Telegram');setTimeout(load,30000)}
 async function bulkStart(){if(!confirm('Запустить прогрев всем новым аккаунтам? Каналы подберутся из общего пула.'))return;const r=await run(()=>post('/bulk/start'));if(r)toast('Запущено: '+r.started);load()}
 async function bulk(spam){for(const a of accs.filter(a=>a.status!=='dead')){toast('Обновляю '+name(a)+'…');await run(()=>post(`/${a.id}/refresh?spam=${spam?1:0}`))}await load();toast('Готово')}
 
@@ -250,7 +251,7 @@ async function tLogs(a,e){e.innerHTML='<div class="card mu">Загрузка…<
 /* ── настройки плана ── */
 function settings(m){
   if(!SET){m.innerHTML='<p class="mu">Загрузка…</p>';return}
-  const P=SET.plan,g=SET.gemini,zsel=(id,v)=>`<select id="${id}">${Object.keys(ZN).map(z=>`<option value="${z}" ${v===z?'selected':''}>${ZN[z]}</option>`).join('')}</select>`;
+  const P=SET.plan,g=SET.gemini,NC=SET.notify,N=SET.notify_status||{},zsel=(id,v)=>`<select id="${id}">${Object.keys(ZN).map(z=>`<option value="${z}" ${v===z?'selected':''}>${ZN[z]}</option>`).join('')}</select>`;
   const dayRow=(k,l)=>{const d=P.day_plan[k];return `<tr><td>${l}</td><td><input class="num" type="number" id="d_${k}_z" value="${d.zones}" min="1" max="3"></td>
    <td><div class="row" style="flex-wrap:nowrap"><input class="num" type="number" id="d_${k}_p0" value="${d.posts[0]}"><input class="num" type="number" id="d_${k}_p1" value="${d.posts[1]}"></div></td>
    <td><input type="checkbox" id="d_${k}_r" ${d.react?'checked':''}></td><td><input class="num" type="number" id="d_${k}_mr" value="${d.max_react}"></td><td><input type="checkbox" id="d_${k}_c" ${d.comment?'checked':''}></td></tr>`};
@@ -262,6 +263,18 @@ function settings(m){
    ${field('p_ratio','Доля постов с реакцией (0.55: 4 поста→2, 7→4)',P.react_ratio,'number','step="0.05"')}${field('p_skip','Шанс пропустить сессию с 3 дня, %',Math.round(P.skip_chance*100),'number')}</div></div>
   <h3>Профиль (ник, юзернейм, аватарка, описание)</h3><div class="card"><div class="grid">${Object.keys(PF).map(f=>`<div><label>${PF[f]}: день и зона</label><div class="row"><input type="number" class="num" id="pd_${f}" value="${P.profile_days[f]}">${zsel('pz_'+f,P.profile_zones[f])}</div></div>`).join('')}
    ${field('p_gap','Минимум минут между любыми действиями аккаунта',P.profile_gap_min,'number')}${field('p_fun','Обычный прогрев в воронке, дней',P.funnel_days,'number')}</div></div>
+  <h3>Уведомления в Telegram и мониторинг</h3><div class="card">
+   <p class="mu" style="margin:0 0 8px">${N.configured?`Бот настроен, сообщения идут в чат <b>${esc(N.chat_id)}</b>. Отправлено: ${N.sent}, ошибок доставки: ${N.failed}.`:'<b class="bad">Уведомления не настроены:</b> задай переменную <code>CENTER_NOTIFY_BOT_TOKEN</code> в Render (токен бота от @BotFather) и один раз напиши этому боту /start с аккаунта, на который должны идти сообщения.'}
+   ${N.last_error?`<br><span class="bad">Последняя ошибка доставки: ${esc(N.last_error)}</span>`:''}
+   ${N.last_cycle?`<br>Последняя проверка живости: ${fdt(N.last_cycle*1000)} (${esc(N.last_cycle_info||'')}).`:''}</p>
+   <label class="chk"><input type="checkbox" id="n_en" ${NC.enabled?'checked':''}>Отправлять уведомления</label>
+   <label class="chk"><input type="checkbox" id="n_tr" ${NC.task_results?'checked':''}>Результат каждой сессии (сколько каналов и постов просмотрено, реакции)</label>
+   <label class="chk"><input type="checkbox" id="n_cm" ${NC.comments?'checked':''}>Каждый оставленный комментарий (текст и канал)</label>
+   <label class="chk"><input type="checkbox" id="n_pl" ${NC.plan?'checked':''}>План на день для каждого аккаунта</label>
+   <label class="chk"><input type="checkbox" id="n_mo" ${NC.monitor?'checked':''}>Проверка живости аккаунтов (сессия, прокси, спамблок, flood) — проблемы приходят сразу</label>
+   <label class="chk"><input type="checkbox" id="n_dg" ${NC.digest?'checked':''}>Итоги дня</label>
+   <div class="grid">${field('n_int','Проверка живости, раз в N минут (5–120)',NC.monitor_interval_min,'number')}${field('n_dgh','Итоги дня в час (по Киеву)',NC.digest_hour,'number')}${field('n_hb','«Центр жив» каждые N минут (0 = выкл)',NC.heartbeat_min,'number')}</div>
+   <div class="row" style="margin-top:8px"><button onclick="testNotify()">Отправить тест</button><button onclick="runMonitor()">Проверить всех сейчас</button><span id="n_res" class="mu"></span></div></div>
   <h3>Активность аккаунтов в воронке</h3><div class="card"><p class="mu" style="margin:0 0 8px">Чтобы аккаунт в боте не выглядел «только ботом»: иногда читает каналы, ставит реакции, редко комментирует. Идёт через сессию бота, в те же зоны времени. Каналы берутся из карточки аккаунта.</p>
    <label class="chk"><input type="checkbox" id="fa_en" ${P.funnel_activity.enabled?'checked':''}>Включить фоновую активность аккаунтов в воронке</label>
    <div class="grid">${field('fa_after','Начинать через N дней после переноса',P.funnel_activity.start_after_days,'number')}${field('fa_off','Шанс выходного дня, %',Math.round(P.funnel_activity.off_day_chance*100),'number')}
@@ -284,7 +297,10 @@ async function saveSettings(){const P={days:num('#p_days'),zones:{},day_plan:{},
   for(const z in ZN)P.zones[z]=[num(`#z_${z}0`),num(`#z_${z}1`)];
   for(const k of ['1','2','default'])P.day_plan[k]={zones:num(`#d_${k}_z`),posts:[num(`#d_${k}_p0`),num(`#d_${k}_p1`)],react:$(`#d_${k}_r`).checked,max_react:num(`#d_${k}_mr`),comment:$(`#d_${k}_c`).checked};
   for(const f in PF){P.profile_days[f]=num('#pd_'+f);P.profile_zones[f]=$('#pz_'+f).value}
-  const x=await run(()=>api('/settings',{method:'PUT',body:JSON.stringify({plan:P,gemini:gemForm()})}),'Сохранено');if(x){SET=x;draw()}}
+  const x=await run(()=>api('/settings',{method:'PUT',body:JSON.stringify({plan:P,gemini:gemForm(),notify:notifyForm()})}),'Сохранено');if(x){SET=x;draw()}}
+const notifyForm=()=>({enabled:$('#n_en').checked,task_results:$('#n_tr').checked,comments:$('#n_cm').checked,plan:$('#n_pl').checked,monitor:$('#n_mo').checked,digest:$('#n_dg').checked,monitor_interval_min:num('#n_int'),digest_hour:num('#n_dgh'),heartbeat_min:num('#n_hb')});
+async function testNotify(){const e=$('#n_res');e.textContent='Отправляю…';try{const r=await post('/notify/test');e.innerHTML=r.ok?'<span class="ok">доставлено ✓ — проверь Telegram</span>':'<span class="bad">не доставлено: '+esc(r.error)+'</span>'}catch(x){e.innerHTML='<span class="bad">'+esc(x.message)+'</span>'}}
+async function runMonitor(){const e=$('#n_res');try{await post('/monitor/run');e.innerHTML='<span class="ok">проверка запущена, результаты придут в Telegram и появятся в «Последний вход ок»</span>'}catch(x){e.innerHTML='<span class="bad">'+esc(x.message)+'</span>'}}
 setInterval(()=>{if(document.hidden)return;if(view==='overview')run(()=>api('')).then(r=>{if(r&&view==='overview'){accs=r;drawSide();draw()}});},30000);
 load();
 </script></body></html>
