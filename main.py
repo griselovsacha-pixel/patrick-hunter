@@ -153,10 +153,13 @@ async def _funnel_add(r: dict):
     acc._run_task = asyncio.create_task(run_account(acc))
     _background_tasks.append(acc._run_task)
     logger.info("🔀 Воронка: аккаунт центра #%s запускается как «%s»", r["id"], acc.label)
+    asyncio.create_task(accounts_center.event(r["id"], f"Запускается в боте как <b>«{acc.label}»</b>. Обычный прогрев воронки включён.", "start"))
 
 
 async def _funnel_remove(acc):
     logger.info("🔀 Воронка: аккаунт «%s» выведен из воронки — останавливаю", acc.label)
+    if getattr(acc, "center_id", None):
+        asyncio.create_task(accounts_center.event(acc.center_id, f"Выведен из воронки, остановлен в боте («{acc.label}»).", "stop"))
     task = getattr(acc, "_run_task", None)
     if task and not task.done():
         task.cancel()
