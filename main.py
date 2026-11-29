@@ -440,6 +440,9 @@ async def supabase_get(
 
 admin_accounts.register(app, lambda: accounts, check_admin_auth, supabase_get, _center_meta)  # карточки аккаунтов в админке
 
+import assistant                                                                       # ИИ-ассистент «Александр» на всех страницах
+assistant.setup(app, check_admin_auth, supabase_get, lambda: accounts, accounts_center)
+
 
 def _parse_datetime(value):
     if not value:
