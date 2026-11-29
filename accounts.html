@@ -148,7 +148,7 @@ function add(m){
     <div class="row" style="margin-top:8px"><button class="pri" onclick="doImport()">Импортировать</button></div></div></div>
   <div id="pwBox" class="card" style="display:none;margin-top:14px"><b>Нужен пароль 2FA</b><div class="row" style="margin-top:8px"><input id="pw" type="password"><button class="pri" onclick="sendPw()">Подтвердить</button></div></div>`}
 const ctx=()=>({proxy:$('#a_proxy').value.trim()||null,lang:$('#a_lang').value,label:$('#a_label').value.trim(),registered_at:$('#a_reg').value,notes:$('#a_notes').value.trim()});
-async function added(r){if(!r?.id)return;toast('Аккаунт добавлен');sel=r.id;sub='info';await load();go('acc',r.id)}
+async function added(r){if(!r?.id)return;toast('Аккаунт добавлен');sel=r.id;sub='info';await load();go('acc',r.id);window.PHAssistant&&PHAssistant.openSetup({target:'center',account:r.id,fresh:true})}
 async function sendPhone(){const r=await run(()=>post('/login/phone',{phone:$('#ph').value,...ctx()}),'Код отправлен');if(r){LOGIN.token=r.token;$('#codeBox').style.display='block'}}
 async function sendCode(){const r=await run(()=>post('/login/code',{token:LOGIN.token,code:$('#code').value}));if(r?.need_password)$('#pwBox').style.display='block';else added(r)}
 async function sendPw(){added(await run(()=>post('/login/code',{token:LOGIN.token,password:$('#pw').value})))}
@@ -211,12 +211,12 @@ const profileBody=()=>({profile_plan:{first_name:$('#pp_fn').value.trim(),last_n
 async function saveProfile(){await run(()=>patch('/'+sel,profileBody()),'Профиль сохранён');load()}
 
 /* ── прогрев ── */
-async function tWarm(a,e){const P=SET.plan,on=a.warmup_enabled;
+async function tWarm(a,e){const P=SET.plan,PD=a.plan_days||P.days,on=a.warmup_enabled;
   const ch=(a.channels||[]);
-  const strip=Array.from({length:P.days},(_,i)=>`<i class="${a.status==='ready'||a.status==='working'||i+1<(a.day||0)?'d':i+1===a.day&&a.status==='warming'?'c':''}"></i>`).join('');
+  const strip=Array.from({length:PD},(_,i)=>`<i class="${a.status==='ready'||a.status==='working'||i+1<(a.day||0)?'d':i+1===a.day&&a.status==='warming'?'c':''}"></i>`).join('');
   e.innerHTML=`${a.spam_status==='limited'?'<div class="banner">На аккаунте спамблок: комментарии отключены, остальное (чтение, реакции, профиль) работает.</div>':''}
-  <div class="card"><div class="row"><b>${on?`Идёт: день ${a.day} из ${P.days}`:a.status==='warming'?`На паузе: день ${a.day} из ${P.days}`:a.status==='ready'?'Прогрев завершён — можно в воронку':a.status==='working'?(SET.plan.funnel_activity.enabled?'Аккаунт в воронке: центр лишь иногда читает каналы и ставит реакции (фоновая активность)':'Аккаунт в воронке, центр его не трогает'):'Прогрев не запущен'}</b>
-   <span style="margin-left:auto" class="row"><button class="pri" onclick="warm('start')" ${a.status==='working'?'disabled':''}>Запустить</button><button onclick="warm('stop')">Пауза</button>
+  <div class="card"><div class="row"><b>${on?`Идёт: день ${a.day} из ${PD}`:a.status==='warming'?`На паузе: день ${a.day} из ${PD}`:a.status==='ready'?'Прогрев завершён — можно в воронку':a.status==='working'?(SET.plan.funnel_activity.enabled?'Аккаунт в воронке: центр лишь иногда читает каналы и ставит реакции (фоновая активность)':'Аккаунт в воронке, центр его не трогает'):'Прогрев не запущен'}</b>
+   <span style="margin-left:auto" class="row"><button class="pri" onclick="warm('start')" ${a.status==='working'?'disabled':''}>Запустить</button><button onclick="PHAssistant.openSetup({target:'center',account:${a.id}})">✨ ИИ-настройка</button><button onclick="warm('stop')">Пауза</button>
    <button onclick="warm('replan')">Пересоставить сегодня</button><button onclick="warm('next')">Ближайшую задачу сейчас</button><button class="dng" onclick="if(confirm('Начать прогрев заново с дня 1?'))warm('reset')">С нуля</button></span></div>
    <div class="days">${strip}</div><p class="mu" style="margin:8px 0 0">${a.status==='warming'?`Сегодня выполнено сессий: ${a.today_done} из ${a.today_total}. `:''}День 1 — только чтение, день 2 — мягко, 3+ — полный план. Время задач каждый день случайное в пределах зон (по Киеву).</p></div>
   <h3>Каналы аккаунта (${ch.length} из 5)</h3><div class="card"><label>Юзернеймы, по одному в строке. За сессию читаются 1–3 из них, вступление в канал — только при первом чтении.</label>
@@ -303,4 +303,5 @@ async function testNotify(){const e=$('#n_res');e.textContent='Отправля�
 async function runMonitor(){const e=$('#n_res');try{await post('/monitor/run');e.innerHTML='<span class="ok">проверка запущена, результаты придут в Telegram и появятся в «Последний вход ок»</span>'}catch(x){e.innerHTML='<span class="bad">'+esc(x.message)+'</span>'}}
 setInterval(()=>{if(document.hidden)return;if(view==='overview')run(()=>api('')).then(r=>{if(r&&view==='overview'){accs=r;drawSide();draw()}});},30000);
 load();
-</script></body></html>
+</script>
+<script src="/assistant.js" defer></script></body></html>
