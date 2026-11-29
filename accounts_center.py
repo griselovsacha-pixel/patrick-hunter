@@ -39,6 +39,8 @@ API_ID = int(os.getenv("TELEGRAM_API_ID", "31206776"))
 API_HASH = os.getenv("TELEGRAM_API_HASH", "7ca69453a014d6a87d67afe4d9df8284")
 DSN = (os.getenv("DATABASE_URL") or "").strip()
 import gemini_router
+import center_notify
+import html as _html
 GEMINI_KEY = gemini_router.router.configured()   # есть ли ключи (GEMINI_API_KEY / GEMINI_API_KEYS)
 _FKEY = (os.getenv("FERNET_KEY") or "").strip()
 fernet = Fernet(_FKEY.encode()) if (Fernet and _FKEY) else None
@@ -52,6 +54,7 @@ pool: asyncpg.Pool = None
 pending: dict = {}
 RECENT: list = []
 _runner = None
+_monitor = None
 _check_auth = None
 FLOOD_WORDS = ("no limits", "good news", "свободен от", "вільний від", "не обмежен", "на вашем аккаунте нет ограничений")
 DEAD_ERRORS = tuple(getattr(errors, n) for n in (
@@ -96,6 +99,16 @@ DEFAULT_GEMINI = {"enabled": True, "model": "", "temperature": 0.9,
                "Если пост - реклама, розыгрыш, подборка ссылок, сказать нечего или не уверен - верни ровно SKIP. "
                "Верни только текст комментария.")}
 
+notifier = center_notify.Notifier()
+DEFAULT_NOTIFY = {"enabled": True, "task_results": True, "plan": True, "comments": True, "monitor": True,
+                  "monitor_interval_min": 10, "heartbeat_min": 0, "digest": True, "digest_hour": 23}
+_ncache = {"t": 0.0, "v": None}
+MON: dict = {}                 # id -> состояние монитора (в памяти)
+_ALOCKS: dict = {}             # id -> asyncio.Lock: одно подключение к аккаунту за раз (монитор / задачи / ручные действия)
+_last = {"digest": "", "heartbeat": 0.0, "cycle": 0.0, "cycle_info": ""}
+STATUS_RU = {"new": "новый", "warming": "прогрев", "ready": "прогрет", "working": "в воронке", "banned": "бан", "dead": "сессия мертва"}
+LV = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "crit": "🚨", "plan": "🗓", "comment": "💬", "done": "🎉", "start": "▶️", "stop": "⏸"}
+
 TABLES = ("center_accounts", "center_logs", "center_tasks", "center_settings")
 DDL = """
 create table if not exists center_settings(key text primary key, value jsonb not null default '{}'::jsonb);
@@ -129,6 +142,49 @@ alter table center_settings enable row level security;
 """
 COUNTRY = {"1": "US/CA", "7": "RU/KZ", "380": "UA", "886": "TW", "86": "CN", "44": "GB", "91": "IN",
            "62": "ID", "55": "BR", "90": "TR", "84": "VN", "49": "DE", "33": "FR", "48": "PL", "375": "BY"}
+
+
+# ───────────── уведомления ─────────────
+def esc(x): return _html.escape(str(x if x is not None else ""), quote=False)
+
+def alock(aid):
+    return _ALOCKS.setdefault(aid, asyncio.Lock())
+
+async def notify_cfg():
+    now = time.monotonic()
+    if _ncache["v"] is None or now - _ncache["t"] > 20:
+        try: v = await pool.fetchval("select value from center_settings where key='notify'") or {}
+        except Exception: v = {}
+        _ncache.update(t=now, v={**DEFAULT_NOTIFY, **v})
+    return _ncache["v"]
+
+def acc_card(a):
+    """Краткая карточка аккаунта для сообщений (без прокси-паролей и сессий)."""
+    name = " ".join(x for x in (a["first_name"], a["last_name"]) if x) or a["label"] or f"#{a['id']}"
+    d = day_index(a)
+    px = "выкл (IP сервера)" if not a["proxy_on"] else {"ok": f"ok{(' ' + str(a['proxy_ms']) + ' мс') if a['proxy_ms'] else ''}", "dead": "НЕ РАБОТАЕТ"}.get(a["proxy_status"], a["proxy_status"] or "?")
+    sp = {"free": "чист", "limited": "СПАМБЛОК"}.get(a["spam_status"], "не проверен")
+    return (f"👤 {esc(name)}" + (f" · @{esc(a['username'])}" if a["username"] else "") + f" · ID {a['tg_id'] or '—'}\n"
+            f"📱 {('+' + esc(a['phone'])) if a['phone'] else '—'} · 2FA: {'есть' if a['has_2fa'] else 'нет' if a['has_2fa'] is not None else '?'}\n"
+            f"📊 {STATUS_RU.get(a['status'], a['status'])}" + (f" · день {d}" if d and a["status"] == "warming" else "") + (f" · бот №{FUNNEL_BASE + a['id']}" if a["status"] == "working" else "") + "\n"
+            f"🌐 прокси: {esc(px)} · спамблок: {sp}")
+
+async def event(aid, text, level="info", key=None, ttl=0, card=True, cfgkey=None, silent=False):
+    """Событие: лог сервера + (если включено) сообщение в Telegram. text — HTML (динамику оборачивать в esc())."""
+    try:
+        cfg = await notify_cfg()
+        if not cfg["enabled"] or (cfgkey and not cfg.get(cfgkey, True)):
+            logger.info("[event/off] #%s %s", aid, text.replace("\n", " | ")[:200]); return
+        a = await pool.fetchrow("select * from center_accounts where id=$1", aid) if aid else None
+        head = f"{LV.get(level, 'ℹ️')} <b>{esc(a['label'] or a['first_name'] or ('#' + str(a['id']))) if a else 'Центр аккаунтов'}</b>\n"
+        msg = head + text + (("\n\n" + acc_card(a)) if (card and a) else "")
+        notifier.send(msg, key=(f"{aid}:{key}" if key else None), ttl=ttl, silent=silent or level in ("info", "ok", "plan"))
+    except Exception as e:
+        logger.warning("event: %r", e)
+
+def say(text, level="info", key=None, ttl=0):
+    """Системное событие без привязки к аккаунту (синхронно, без БД)."""
+    notifier.send(f"{LV.get(level, 'ℹ️')} <b>Центр аккаунтов</b>\n{text}", key=key, ttl=ttl, silent=level in ("info", "ok"))
 
 
 # ───────────── утилиты ─────────────
@@ -260,12 +316,13 @@ async def session_of(acc):
         yield shared; return
     if acc["status"] == "working":
         raise RuntimeError("аккаунт работает в воронке и ещё не поднят там — подожди минуту (две сессии одновременно запрещены)")
-    c = client_of(acc, dec(acc)); await c.connect()
-    try:
-        if not await c.is_user_authorized(): raise RuntimeError("сессия мертва")
-        yield c
-    finally:
-        await c.disconnect()
+    async with alock(acc["id"]):
+        c = client_of(acc, dec(acc)); await c.connect()
+        try:
+            if not await c.is_user_authorized(): raise RuntimeError("сессия мертва")
+            yield c
+        finally:
+            await c.disconnect()
 
 async def funnel_accounts():
     """Для основного бота: аккаунты, перенесённые в воронку (сессия уже расшифрована)."""
@@ -333,7 +390,10 @@ async def refresh(aid, spam=True):
         dead = isinstance(e, DEAD_ERRORS) or "мертва" in str(e)
         await pool.execute("""update center_accounts set last_error=$2, status=case when $3 then 'dead' else status end,
             proxy_status=case when proxy_on and not $3 then 'dead' else proxy_status end where id=$1""", aid, repr(e)[:300], dead)
-        await log(aid, "error", f"обновление: {e!r}"); raise
+        await log(aid, "error", f"обновление: {e!r}")
+        if dead: await event(aid, f"<b>СЕССИЯ МЕРТВА</b>\n{esc(repr(e)[:200])}", "crit", key="dead", ttl=3600)
+        else: await event(aid, f"Не удалось подключиться:\n{esc(repr(e)[:200])}", "warn", key="conn", ttl=900)
+        raise
 
 async def save_new(c, proxy, lang, label=None, extra=None):
     extra = extra or {}
@@ -352,6 +412,7 @@ async def save_new(c, proxy, lang, label=None, extra=None):
         guess_country(me.phone or ""), proxy or None, bool(proxy), c.api_id, c.api_hash, dev,
         parse_date(extra.get("registered_at")), (extra.get("notes") or "").strip() or None)
     await collect_info(aid, c); await log(aid, "info", "аккаунт добавлен"); await c.disconnect()
+    await event(aid, "Аккаунт <b>добавлен</b> в центр.", "ok")
     return aid
 
 
@@ -436,7 +497,8 @@ async def plan_day(acc, plan):
     if d > plan["days"]:
         await pool.execute("update center_accounts set status='ready', warmup_enabled=false where id=$1", acc["id"])
         await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", acc["id"])
-        await log(acc["id"], "info", f"прогрев {plan['days']} дн. завершён → «готов», можно переносить в воронку"); return
+        await log(acc["id"], "info", f"прогрев {plan['days']} дн. завершён → «готов», можно переносить в воронку")
+        await event(acc["id"], f"Прогрев <b>{plan['days']} дн. завершён</b>. Аккаунт готов — можно переносить в основную воронку.", "done"); return
     dc = plan["day_plan"].get(str(d)) or plan["day_plan"]["default"]
     earliest = now + timedelta(minutes=3)
     if not ws.get("planned_once"):                       # свежую сессию не дёргаем сразу после входа
@@ -463,7 +525,9 @@ async def plan_day(acc, plan):
         await pool.execute("insert into center_tasks(account_id,run_at,kind,payload) values($1,$2,$3,$4)", acc["id"], t, kind, payload)
     ws.update(plan_date=str(today), clock=clocks)
     await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
-    await log(acc["id"], "plan", f"день {d}: " + (", ".join(f"{k} {t.strftime('%H:%M')}" for t, k, _ in sorted(tasks, key=lambda x: x[0])) or "задач на сегодня нет"))
+    _pl = ", ".join(f"{k} {t.strftime('%H:%M')}" for t, k, _ in sorted(tasks, key=lambda x: x[0])) or "задач на сегодня нет"
+    await log(acc["id"], "plan", f"день {d}: " + _pl)
+    await event(acc["id"], f"План на день {d}: {esc(_pl)}", "plan", cfgkey="plan", card=False)
 
 
 async def plan_funnel_day(acc, plan):
@@ -492,7 +556,9 @@ async def plan_funnel_day(acc, plan):
         await pool.execute("insert into center_tasks(account_id,run_at,kind,payload) values($1,$2,'session',$3)",
                            acc["id"], t, {"zone": z, "comment": c, "funnel": True})
     await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
-    await log(acc["id"], "plan", "воронка, активность: " + (", ".join(f"{t.strftime('%H:%M')}" for t, _, _ in sorted(tasks)) or "сегодня выходной"))
+    _pl = ", ".join(f"{t.strftime('%H:%M')}" for t, _, _ in sorted(tasks)) or "сегодня выходной"
+    await log(acc["id"], "plan", "воронка, активность: " + _pl)
+    await event(acc["id"], f"Воронка, фоновая активность на сегодня: {esc(_pl)}", "plan", cfgkey="plan", card=False)
 
 
 # ───────────── выполнение ─────────────
@@ -576,10 +642,12 @@ async def try_comment(c, acc, ws, reacted, today):
             await c.send_message(ent, text, comment_to=m.id)
             ws["comment_date"] = today; ws["comment_retry"] = None; hist[ch] = today
             await log(acc["id"], "comment", f"{ch}: {text}")
+            await event(acc["id"], f"Оставлен комментарий в {esc(ch)}:\n«{esc(text)}»", "comment", cfgkey="comments", card=False)
             return "комментарий оставлен"
         except errors.FloodWaitError: raise
         except Exception as e:
             await log(acc["id"], "error", f"комментарий {ch}: {e!r}")
+            if "Gemini" in str(e): await event(acc["id"], f"Gemini не отвечает, комментарии не пишутся:\n{esc(e)}", "warn", key="gemini", ttl=1800, card=False)
     ws["comment_retry"] = today
     return "комментарий: не нашлось подходящего поста, попробую в следующей сессии"
 
@@ -600,6 +668,9 @@ async def do_profile(c, acc, ws, kind):
     await collect_info(acc["id"], c)
     return f"профиль: {f} установлен"
 
+TK_RU = {"session": "сессия", "p_name": "профиль: имя", "p_username": "профиль: юзернейм", "p_avatar": "профиль: аватарка", "p_bio": "профиль: описание"}
+ZN_RU = {"morning": "утро", "day": "день", "evening": "вечер"}
+
 async def run_task(t, plan):
     acc = await get_acc(t["account_id"]); ws = dict(acc["wstate"] or {}); status, res = "done", "ok"
     pl = dict(t["payload"] or {}); funnel = bool(pl.get("funnel"))
@@ -608,7 +679,7 @@ async def run_task(t, plan):
         pl["dc"] = {"zones": 1, "posts": fa["posts"], "react": fa["max_react"] > 0, "comment": True, "max_react": fa["max_react"]}
         plan = {**plan, "react_ratio": fa["react_ratio"], "channels_per_session": [1, 2]}
     await pool.execute("update center_tasks set status='running' where id=$1", t["id"])
-    pause = False
+    pause = False; dead = False; flood_sec = 0
     try:
         if (ws.get("wait_until") or 0) > time.time(): status, res = "missed", "пропущено: flood-wait"
         else:
@@ -620,6 +691,7 @@ async def run_task(t, plan):
             await pool.execute("update center_accounts set last_seen_ok=now(), last_error=null where id=$1", acc["id"])
     except errors.FloodWaitError as e:
         ws["wait_until"] = time.time() + e.seconds + 60; status, res = "failed", f"FloodWait {e.seconds}с"
+        flood_sec = e.seconds
     except Exception as e:
         status, res = "failed", (repr(e) if str(e) == "" else f"{type(e).__name__}: {e}")[:300]
         dead = (isinstance(e, DEAD_ERRORS) or "мертва" in str(e)) and not funnel   # судьбу аккаунта в воронке решает сам бот
@@ -633,13 +705,22 @@ async def run_task(t, plan):
     await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
     await pool.execute("update center_tasks set status=$2, result=$3, done_at=now() where id=$1", t["id"], status, res)
     await log(acc["id"], "task" if status == "done" else "error", f"{t['kind']}: {res}")
+    # --- уведомления ---
+    tag = f"{TK_RU.get(t['kind'], t['kind'])}" + (f" ({ZN_RU.get(pl.get('zone'), pl.get('zone'))})" if pl.get("zone") else "") + (" · воронка" if funnel else "")
+    if status == "done": await event(acc["id"], f"<b>{esc(tag)}</b>\n{esc(res)}", "ok", cfgkey="task_results", card=False)
+    elif status == "missed": await event(acc["id"], f"<b>{esc(tag)}</b> пропущена\n{esc(res)}", "info", cfgkey="task_results", card=False)
+    elif dead: await event(acc["id"], f"<b>СЕССИЯ МЕРТВА</b> при задаче «{esc(tag)}»\n{esc(res)}", "crit", key="dead", ttl=3600)
+    elif flood_sec >= 3600: await event(acc["id"], f"<b>FloodWait {flood_sec // 60} мин</b> при «{esc(tag)}»", "warn", key="flood", ttl=3600)
+    else: await event(acc["id"], f"<b>Ошибка: {esc(tag)}</b>\n{esc(res)}", "warn", key="taskfail", ttl=600)
     if pause and funnel:
         await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", acc["id"])
         await log(acc["id"], "error", "фоновая активность в воронке отключена для этого аккаунта: 3 неудачные сессии подряд (на бота это не влияет)")
+        await event(acc["id"], "Фоновая активность в воронке <b>отключена</b>: 3 неудачные сессии подряд (на работу бота не влияет).", "warn")
     elif pause:
         await pool.execute("update center_accounts set warmup_enabled=false where id=$1", acc["id"])
         await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", acc["id"])
         await log(acc["id"], "error", "прогрев поставлен на паузу: 3 неудачные сессии подряд. Проверь прокси/аккаунт и запусти снова")
+        await event(acc["id"], "Прогрев поставлен <b>на паузу</b>: 3 неудачные сессии подряд. Проверь прокси и аккаунт, затем нажми «Запустить».", "crit")
 
 async def runner_loop():
     await asyncio.sleep(15); last_clean = 0
@@ -671,11 +752,179 @@ async def runner_loop():
         await asyncio.sleep(30)
 
 
+# ───────────── монитор: проверка живости каждые N минут ─────────────
+def mon_state(aid):
+    return MON.setdefault(aid, {"fails": 0, "dead_n": 0, "miss": 0, "bot_dead": False, "flood_alert": 0.0})
+
+async def mark_dead(acc, why):
+    await pool.execute("update center_accounts set status='dead', warmup_enabled=false, last_error=$2 where id=$1", acc["id"], why[:300])
+    await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", acc["id"])
+    await log(acc["id"], "error", f"монитор: сессия мертва — {why}")
+    await event(acc["id"], f"<b>СЕССИЯ МЕРТВА</b>\n{esc(why)}\nАккаунт помечен «сессия мертва», прогрев остановлен.", "crit", key="dead", ttl=3600)
+
+async def _recovered(acc, m, what):
+    if m["fails"] >= 2:
+        await log(acc["id"], "info", f"монитор: {what} снова работает")
+        await event(acc["id"], f"{what} <b>снова работает</b>.", "ok", key="recovered", ttl=300)
+    m["fails"] = 0
+
+async def monitor_funnel(acc, m):
+    """Аккаунт уже в боте: берём клиента бота, свой вход не делаем. Лишь один лёгкий запрос."""
+    aid = acc["id"]
+    fs = (FUNNEL_STATUS() or {}).get(aid) if FUNNEL_STATUS else None
+    c = CLIENT_PROVIDER(acc) if CLIENT_PROVIDER else None
+    if fs is None:
+        m["miss"] += 1
+        logger.info("[monitor] #%s в воронке, но в боте не запущен (проверка %d)", aid, m["miss"])
+        if m["miss"] == 3:
+            await event(acc["id"], "В воронке, но <b>не запущен в боте</b> уже ~30 минут. Проверь логи сервера (лимит FUNNEL_MAX_ACCOUNTS, ошибка сессии, прокси).", "warn", key="notstarted", ttl=3600)
+        return
+    m["miss"] = 0
+    if fs.get("dead"):
+        if not m["bot_dead"]:
+            m["bot_dead"] = True
+            await pool.execute("update center_accounts set last_error=$2 where id=$1", aid, f"бот: {fs['dead']}"[:300])
+            await log(aid, "error", f"монитор: бот пометил аккаунт мёртвым — {fs['dead']}")
+            await event(aid, f"<b>Бот остановил аккаунт</b>: {esc(fs['dead'])}", "crit", key="botdead", ttl=3600)
+        return
+    m["bot_dead"] = False
+    if c is None or not c.is_connected():
+        m["fails"] += 1
+        logger.warning("[monitor] #%s клиент бота не подключён (%d)", aid, m["fails"])
+        if m["fails"] == 2: await event(aid, "Клиент аккаунта в боте <b>потерял соединение</b> (2 проверки подряд).", "warn", key="botconn", ttl=1800)
+        return
+    try:
+        t0 = time.time()
+        await asyncio.wait_for(c(functions.users.GetUsersRequest(id=[types.InputUserSelf()])), 25)
+        ms = int((time.time() - t0) * 1000)
+        await pool.execute("update center_accounts set last_seen_ok=now(), proxy_ms=$2, last_error=null where id=$1", aid, ms)
+        logger.info("[monitor] #%s (воронка) жив, %d мс", aid, ms)
+        await _recovered(acc, m, "Соединение аккаунта в боте")
+    except asyncio.CancelledError: raise
+    except DEAD_ERRORS as e:
+        await log(aid, "error", f"монитор (воронка): {e!r}")
+        await event(aid, f"<b>СЕССИЯ МЕРТВА в боте</b>\n{esc(repr(e)[:200])}", "crit", key="dead", ttl=3600)
+    except Exception as e:
+        m["fails"] += 1
+        logger.warning("[monitor] #%s (воронка) ошибка %r (%d)", aid, e, m["fails"])
+        if m["fails"] == 2: await event(aid, f"Аккаунт в боте не отвечает:\n{esc(repr(e)[:200])}", "warn", key="botconn", ttl=1800)
+
+async def monitor_one(acc):
+    aid = acc["id"]; m = mon_state(aid)
+    ws = acc["wstate"] or {}
+    w = ws.get("wait_until") or 0
+    if w - time.time() > 3600 and time.time() - m["flood_alert"] > 6 * 3600:
+        m["flood_alert"] = time.time()
+        await event(aid, f"<b>FloodWait ещё ~{int((w - time.time()) // 60)} мин</b> — аккаунт ограничен Telegram, задачи пропускаются.", "warn")
+    if acc["status"] == "working": return await monitor_funnel(acc, m)
+    lock = alock(aid)
+    if lock.locked():
+        logger.info("[monitor] #%s занят (задача/ручное действие), пропуск", aid); return
+    async with lock:
+        c = client_of(acc, dec(acc)); t0 = time.time()
+        try:
+            await asyncio.wait_for(c.connect(), 40)
+            if not await asyncio.wait_for(c.is_user_authorized(), 25):
+                m["dead_n"] += 1
+                logger.warning("[monitor] #%s не авторизован (%d)", aid, m["dead_n"])
+                if m["dead_n"] >= 2: await mark_dead(acc, "сессия не авторизована: отозвана, аккаунт удалён или заблокирован")
+                return
+            m["dead_n"] = 0; ms = int((time.time() - t0) * 1000)
+            px = "ok" if (acc["proxy_on"] and acc["proxy"]) else "off"
+            await pool.execute("update center_accounts set last_seen_ok=now(), proxy_ms=$2, proxy_status=$3 where id=$1", aid, ms, px)
+            logger.info("[monitor] #%s жив, %d мс, прокси %s", aid, ms, px)
+            await _recovered(acc, m, "Подключение (прокси)" if acc["proxy_on"] else "Подключение")
+            last = acc["spam_checked_at"]
+            if not last or datetime.now(timezone.utc) - last > timedelta(hours=6):          # спамблок раз в 6 часов
+                st, txt = await asyncio.wait_for(check_spam(c), 60)
+                await pool.execute("update center_accounts set spam_status=$2, spam_text=$3, spam_checked_at=now() where id=$1", aid, st, txt)
+                logger.info("[monitor] #%s спамблок: %s", aid, st)
+                if acc["spam_status"] in ("free", "limited") and acc["spam_status"] != st:
+                    await log(aid, "info", f"монитор: спамблок {acc['spam_status']} → {st}")
+                    if st == "limited": await event(aid, f"<b>Получен СПАМБЛОК</b>\n{esc(txt[:300])}\nКомментарии для аккаунта отключены.", "warn")
+                    else: await event(aid, "<b>Спамблок снят</b> — аккаунт снова чист.", "ok")
+        except asyncio.CancelledError: raise
+        except DEAD_ERRORS as e: await mark_dead(acc, repr(e))
+        except errors.FloodWaitError as e:
+            logger.warning("[monitor] #%s FloodWait %ss", aid, e.seconds)
+        except Exception as e:
+            m["fails"] += 1
+            where = "прокси" if acc["proxy_on"] else "сеть/IP сервера"
+            logger.warning("[monitor] #%s не подключился (%s): %r (%d)", aid, where, e, m["fails"])
+            if m["fails"] == 2:           # одна неудача — возможный сбой сети, две подряд — тревога
+                await pool.execute("update center_accounts set last_error=$2, proxy_status=case when proxy_on then 'dead' else proxy_status end where id=$1", aid, f"монитор: {e!r}"[:300])
+                await log(aid, "error", f"монитор: нет подключения ({where}): {e!r}")
+                await event(aid, f"<b>Нет подключения</b> ({where}) — 2 проверки подряд:\n{esc(repr(e)[:200])}", "crit", key="conn", ttl=1800)
+        finally:
+            try: await c.disconnect()
+            except Exception: pass
+
+async def monitor_cycle(force=False):
+    cfg = await notify_cfg()
+    if not cfg["monitor"] and not force: return 0
+    rows = await pool.fetch("select * from center_accounts where status in ('new','warming','ready','working') order by id")
+    for acc in rows:
+        try: await monitor_one(acc)
+        except asyncio.CancelledError: raise
+        except Exception as e: logger.warning("[monitor] #%s: %r", acc["id"], e)
+        await asyncio.sleep(1 if force else random.uniform(2, 6))
+    _last["cycle"] = time.time(); _last["cycle_info"] = f"{len(rows)} акк."
+    logger.info("[monitor] цикл завершён: проверено %d", len(rows))
+    return len(rows)
+
+async def summary_text(compact=False):
+    rows = await pool.fetch("select * from center_accounts where status<>'banned' order by id")
+    tasks = await pool.fetch("""select account_id, kind, status from center_tasks
+        where (run_at at time zone 'Europe/Kyiv')::date=(now() at time zone 'Europe/Kyiv')::date""")
+    com = {r["account_id"]: r["n"] for r in await pool.fetch("""select account_id, count(*) n from center_logs where kind='comment'
+        and (ts at time zone 'Europe/Kyiv')::date=(now() at time zone 'Europe/Kyiv')::date group by 1""")}
+    by = {}
+    for t in tasks: by.setdefault(t["account_id"], []).append(t)
+    out, bad = [], 0
+    for a in rows:
+        ts = by.get(a["id"], []); ses = [t for t in ts if t["kind"] == "session"]
+        done = sum(1 for t in ses if t["status"] == "done"); fail = sum(1 for t in ts if t["status"] == "failed")
+        issues = []
+        if a["status"] == "dead": issues.append("СЕССИЯ МЕРТВА")
+        if a["proxy_on"] and a["proxy_status"] == "dead": issues.append("прокси не работает")
+        if a["spam_status"] == "limited": issues.append("спамблок")
+        if (a["wstate"] or {}).get("wait_until", 0) > time.time(): issues.append("flood")
+        bad += bool(issues)
+        name = a["label"] or a["first_name"] or f"#{a['id']}"
+        line = f"• <b>{esc(name)}</b> [{STATUS_RU.get(a['status'], a['status'])}" + (f", день {day_index(a)}" if a["status"] == "warming" else "") + "]"
+        if not compact: line += f": сессий {done}/{len(ses)}, комментариев {com.get(a['id'], 0)}, ошибок {fail}"
+        if issues: line += " — ⚠️ " + ", ".join(issues)
+        out.append(line)
+    head = f"Аккаунтов: {len(rows)}, с проблемами: {bad}"
+    return head + "\n" + "\n".join(out) if out else "Аккаунтов нет."
+
+async def periodic_reports(cfg):
+    now = kyiv_now()
+    if cfg["digest"] and now.hour == cfg["digest_hour"] and _last["digest"] != str(now.date()):
+        _last["digest"] = str(now.date())
+        notifier.send("📋 <b>Итоги дня</b>\n" + await summary_text(), key="digest", ttl=3600, silent=True)
+    hb = cfg["heartbeat_min"]
+    if hb and time.time() - _last["heartbeat"] > hb * 60:
+        _last["heartbeat"] = time.time()
+        notifier.send("💓 <b>Центр жив</b>\n" + await summary_text(compact=True), silent=True)
+
+async def monitor_loop():
+    await asyncio.sleep(45)
+    while True:
+        t0 = time.time(); cfg = await notify_cfg()
+        try:
+            await monitor_cycle()
+            await periodic_reports(cfg)
+        except asyncio.CancelledError: raise
+        except Exception as e: logger.error("monitor_loop: %r", e)
+        await asyncio.sleep(max(30, max(5, cfg["monitor_interval_min"]) * 60 - (time.time() - t0)))
+
+
 # ───────────── жизненный цикл ─────────────
 def ready() -> bool: return pool is not None and fernet is not None
 
 async def start():
-    global pool, _runner
+    global pool, _runner, _monitor
     if not DSN: logger.warning("Центр аккаунтов отключён: нет DATABASE_URL"); return False
     if fernet is None: logger.warning("Центр аккаунтов отключён: нет FERNET_KEY (или не установлен cryptography)"); return False
     async def init(conn): await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
@@ -685,12 +934,20 @@ async def start():
             try: await conn.execute(stmt)
             except Exception as e: logger.error("center DDL: %s | %s", str(e)[:150], " ".join(stmt.split())[:90])
     _runner = asyncio.create_task(runner_loop())
+    notifier.start(); _monitor = asyncio.create_task(monitor_loop())
+    n = await pool.fetchval("select count(*) from center_accounts")
+    if not notifier.configured(): logger.warning("Уведомления в Telegram выключены: нет CENTER_NOTIFY_BOT_TOKEN (события только в логах)")
+    say(f"🟢 Центр запущен. Аккаунтов: {n}. Монитор: раз в {(await notify_cfg())['monitor_interval_min']} мин.", "ok", key="start", ttl=120)
     logger.info("Центр аккаунтов запущен")
     return True
 
 async def stop():
-    global pool, _runner
+    global pool, _runner, _monitor
+    say("🔴 Центр остановлен (перезапуск или деплой).", "stop")
     if _runner: _runner.cancel()
+    if _monitor: _monitor.cancel()
+    try: await notifier.stop()
+    except Exception: pass
     for v in list(pending.values()):
         try: await v["c"].disconnect()
         except Exception: pass
@@ -812,6 +1069,8 @@ async def h_warm(aid: int, act: str):
             where account_id=$1 and status='pending' order by run_at limit 1)""", aid)
     else: raise HTTPException(400, "неизвестное действие")
     await log(aid, "info", f"прогрев: {act}")
+    if act in ("start", "stop", "reset"):
+        await event(aid, {"start": "Прогрев <b>запущен</b>.", "stop": "Прогрев <b>на паузе</b>.", "reset": "Прогрев <b>начат заново</b> с дня 1."}[act], {"start": "start", "stop": "stop", "reset": "start"}[act])
     return J(pub(await get_acc(aid)))
 
 async def h_bulk_start():
@@ -861,6 +1120,7 @@ async def h_funnel(aid: int):
         funnel_warmup_until=now() + make_interval(days => $2) where id=$1""", aid, days)
     await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", aid)
     await log(aid, "info", f"перенесён в основную воронку (в боте №{FUNNEL_BASE + aid}); обычный прогрев в воронке {days} дн.")
+    await event(aid, f"Перенесён в <b>основную воронку</b>. В боте появится как «Аккаунт {FUNNEL_BASE + aid}» в течение минуты, обычный прогрев — {days} дн.", "done")
     return J(pub(await get_acc(aid)))
 
 async def h_delete(aid: int):
@@ -869,7 +1129,9 @@ async def h_delete(aid: int):
     await pool.execute("delete from center_accounts where id=$1", aid); return J({"ok": True})
 
 async def h_settings_get():
-    return J({"plan": await plan_cfg(), "gemini": await gem_cfg(), "gemini_key_set": bool(GEMINI_KEY), "funnel_base": FUNNEL_BASE})
+    _ncache["v"] = None
+    return J({"plan": await plan_cfg(), "gemini": await gem_cfg(), "gemini_key_set": bool(GEMINI_KEY), "funnel_base": FUNNEL_BASE,
+              "notify": await notify_cfg(), "notify_status": {**notifier.status(), "last_cycle": _last["cycle"], "last_cycle_info": _last["cycle_info"]}})
 
 async def h_settings_put(req: Request):
     d = await req.json()
@@ -877,9 +1139,29 @@ async def h_settings_put(req: Request):
     if "gemini" in d:
         g = {**DEFAULT_GEMINI, **d["gemini"]}; g["temperature"] = _clamp(g.get("temperature"), 0.0, 2.0, 0.9)
         g["model"] = (g.get("model") or DEFAULT_GEMINI["model"]).strip(); d["gemini"] = g
-    for k in ("plan", "gemini"):
+    if "notify" in d:
+        n = {**DEFAULT_NOTIFY, **d["notify"]}
+        for k in ("enabled", "task_results", "plan", "comments", "monitor", "digest"): n[k] = bool(n.get(k))
+        n["monitor_interval_min"] = _clamp(n.get("monitor_interval_min"), 5, 120, 10)
+        n["heartbeat_min"] = _clamp(n.get("heartbeat_min"), 0, 1440, 0)
+        n["digest_hour"] = _clamp(n.get("digest_hour"), 0, 23, 23); d["notify"] = n
+    for k in ("plan", "gemini", "notify"):
         if k in d: await pool.execute("insert into center_settings(key,value) values($1,$2) on conflict(key) do update set value=excluded.value", k, d[k])
     return await h_settings_get()
+
+async def h_notify_test():
+    ok, err = await notifier.post("🔔 <b>Тест уведомлений</b>\nЕсли вы это читаете — доставка в Telegram работает.\n\n" + await summary_text(compact=True))
+    if not ok: logger.warning("notify test: %s", err)
+    return J({"ok": ok, "error": err, **notifier.status()})
+
+async def h_monitor_run():
+    if _last.get("running"): raise HTTPException(409, "проверка уже идёт")
+    async def go():
+        _last["running"] = True
+        try: await monitor_cycle(force=True)
+        finally: _last["running"] = False
+    asyncio.create_task(go())
+    return J({"started": True})
 
 async def h_gem_test(req: Request):
     d = await req.json(); g = {**await gem_cfg(), **(d.get("gemini") or {})}
@@ -975,6 +1257,7 @@ def setup(app, check_auth):
     add("", h_list, "GET")
     add("/settings", h_settings_get, "GET"); add("/settings", h_settings_put, "PUT")
     add("/gemini/test", h_gem_test, "POST"); add("/bulk/start", h_bulk_start, "POST")
+    add("/notify/test", h_notify_test, "POST"); add("/monitor/run", h_monitor_run, "POST")
     add("/login/phone", h_phone, "POST"); add("/login/code", h_code, "POST")
     add("/login/qr", h_qr, "POST"); add("/login/qr/poll", h_qr_poll, "GET")
     add("/import", h_import_str, "POST"); add("/import/file", h_import_file, "POST")
