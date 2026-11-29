@@ -139,6 +139,7 @@ alter table center_accounts enable row level security;
 alter table center_logs enable row level security;
 alter table center_tasks enable row level security;
 alter table center_settings enable row level security;
+alter table center_accounts add column if not exists ai_plan jsonb default '{}'::jsonb;
 """
 COUNTRY = {"1": "US/CA", "7": "RU/KZ", "380": "UA", "886": "TW", "86": "CN", "44": "GB", "91": "IN",
            "62": "ID", "55": "BR", "90": "TR", "84": "VN", "49": "DE", "33": "FR", "48": "PL", "375": "BY"}
@@ -235,6 +236,17 @@ def sanitize_plan(p):
 async def plan_cfg(): return deep(DEFAULT_PLAN, await pool.fetchval("select value from center_settings where key='plan'"))
 async def gem_cfg(): return {**DEFAULT_GEMINI, **(await pool.fetchval("select value from center_settings where key='gemini'") or {})}
 
+def plan_for(acc, plan):
+    """Общий план + индивидуальная настройка аккаунта (её ставит ИИ-ассистент, колонка ai_plan)."""
+    try: ov = acc["ai_plan"]
+    except (KeyError, TypeError): ov = None
+    if not ov: return plan
+    try:
+        import copy as _copy
+        return sanitize_plan(_copy.deepcopy(deep(plan, ov)))
+    except Exception as e:
+        logger.warning("plan_for #%s: %r", acc["id"], e); return plan
+
 def guess_country(phone):
     for n in (3, 2, 1):
         if phone and phone[:n] in COUNTRY: return COUNTRY[phone[:n]]
@@ -289,6 +301,7 @@ def pub(r):
     d = dict(r)
     for k in ("session_enc", "api_hash", "device"): d.pop(k, None)
     d["day"] = day_index(r)
+    d["plan_days"] = ((r["ai_plan"] if "ai_plan" in r.keys() else None) or {}).get("days")   # индивидуальная длительность (ИИ-настройка)
     ws = r["wstate"] or {}
     d["wstate"] = {k: ws[k] for k in ("wait_until", "profile_done", "comment_date", "fa_off", "fails") if k in ws}   # без списков прочитанных постов
     return d
@@ -673,6 +686,7 @@ ZN_RU = {"morning": "утро", "day": "день", "evening": "вечер"}
 
 async def run_task(t, plan):
     acc = await get_acc(t["account_id"]); ws = dict(acc["wstate"] or {}); status, res = "done", "ok"
+    plan = plan_for(acc, plan)
     pl = dict(t["payload"] or {}); funnel = bool(pl.get("funnel"))
     if funnel:                                          # лёгкая фоновая сессия для аккаунта в воронке
         fa = plan["funnel_activity"]
@@ -728,10 +742,10 @@ async def runner_loop():
         try:
             plan = await plan_cfg()
             for acc in await pool.fetch("select * from center_accounts where status='warming' and warmup_enabled and warmup_started_at is not null"):
-                try: await plan_day(acc, plan)
+                try: await plan_day(acc, plan_for(acc, plan))
                 except Exception as e: logger.warning("plan_day %s: %r", acc["id"], e)
             for acc in await pool.fetch("select * from center_accounts where status='working' and farm_enabled"):
-                try: await plan_funnel_day(acc, plan)
+                try: await plan_funnel_day(acc, plan_for(acc, plan))
                 except Exception as e: logger.warning("plan_funnel_day %s: %r", acc["id"], e)
             await pool.execute("update center_tasks set status='missed', result='пропущено: время вышло (сервер спал?)' where status='pending' and run_at < now()-interval '45 minutes'")
             await pool.execute("update center_tasks set status='failed', result='завис' where status='running' and run_at < now()-interval '30 minutes'")
@@ -1044,7 +1058,7 @@ async def h_check_username(aid: int, req: Request):
 async def start_warm(aid):
     acc = await get_acc(aid)
     if acc["status"] in ("working", "dead", "banned"): raise HTTPException(400, f"нельзя запускать прогрев: статус «{acc['status']}»")
-    if acc["status"] == "ready" and (day_index(acc) or 0) > (await plan_cfg())["days"]:
+    if acc["status"] == "ready" and (day_index(acc) or 0) > plan_for(acc, await plan_cfg())["days"]:
         raise HTTPException(400, "прогрев уже завершён. Чтобы повторить с дня 1 — «С нуля»; чтобы работать дальше — «В воронку»")
     if not acc["channels"]: await auto_channels(aid, quiet=True)
     await pool.execute("""update center_accounts set status='warming', warmup_enabled=true,
@@ -1115,7 +1129,7 @@ async def h_funnel(aid: int):
     acc = await get_acc(aid)
     if acc["status"] in ("dead", "banned"): raise HTTPException(400, "аккаунт мёртв — в воронку нельзя")
     if acc["status"] == "working": raise HTTPException(400, "аккаунт уже в воронке")
-    days = (await plan_cfg())["funnel_days"]
+    days = plan_for(acc, await plan_cfg())["funnel_days"]
     await pool.execute("""update center_accounts set status='working', farm_enabled=true, warmup_enabled=false, moved_at=now(),
         funnel_warmup_until=now() + make_interval(days => $2) where id=$1""", aid, days)
     await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", aid)
