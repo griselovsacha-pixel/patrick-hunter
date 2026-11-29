@@ -92,6 +92,7 @@ def register(app, get_accounts, check_admin_auth, supabase_get, get_center_meta=
                 "center_id": getattr(acc, "center_id", None),
                 "funnel_since": cm.get("funnel_since"),
                 "funnel_until": cm.get("funnel_until"),
+                "center_activity": cm.get("activity"),
                 "account": n,
                 "label": acc.label,
                 "ready": bool(acc.ready),
