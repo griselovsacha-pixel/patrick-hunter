@@ -161,13 +161,14 @@ class GeminiRouter:
             for t in pending: t.cancel()
             if pending: await asyncio.gather(*pending, return_exceptions=True)
 
-    async def generate(self, system, user_text, temperature=0.9, max_tokens=1024, prefer=None):
+    async def generate(self, system, user_text, temperature=0.9, max_tokens=1024, prefer=None, json_mode=False):
         """Возвращает (текст, модель). prefer — модель из настроек: попадает в список, дальше ранжирование по скорости."""
         if not self.configured(): raise RuntimeError("не заданы GEMINI_API_KEY / GEMINI_API_KEYS")
         models = list(dict.fromkeys(([prefer] if prefer else []) + self.models))
         payload = {"systemInstruction": {"parts": [{"text": system}]},
                    "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-                   "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens}}
+                   "generationConfig": {"temperature": temperature, "maxOutputTokens": max_tokens,
+                             **({"responseMimeType": "application/json"} if json_mode else {})}}
         saved, self.models = self.models, models          # candidates()/_race работают по актуальному списку
         try:
             text, model = await self._race(self.candidates(models), payload, time.monotonic() + TOTAL_DEADLINE, models)
