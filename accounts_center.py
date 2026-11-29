@@ -236,6 +236,13 @@ def sanitize_plan(p):
 async def plan_cfg(): return deep(DEFAULT_PLAN, await pool.fetchval("select value from center_settings where key='plan'"))
 async def gem_cfg(): return {**DEFAULT_GEMINI, **(await pool.fetchval("select value from center_settings where key='gemini'") or {})}
 
+on_funnel_change = None          # main.py подставляет сюда «толчок»: подхватить изменения воронки сразу, а не через минуту
+
+def _kick_funnel():
+    try:
+        if on_funnel_change: on_funnel_change()
+    except Exception as e: logger.debug("kick funnel: %r", e)
+
 def plan_for(acc, plan):
     """Общий план + индивидуальная настройка аккаунта (её ставит ИИ-ассистент, колонка ai_plan)."""
     try: ov = acc["ai_plan"]
@@ -360,6 +367,33 @@ async def funnel_meta():
                             "where moved_at is not null and farm_enabled")
     return {r["id"]: {"moved_at": r["moved_at"], "funnel_warmup_until": r["funnel_warmup_until"],
                       "registered_at": r["registered_at"]} for r in rows}
+
+
+async def funnel_activity_info():
+    """Фоновая активность центра у аккаунтов в воронке (чтение/реакции/комментарии) — для карточек админки. Ключ — id в центре."""
+    if pool is None: return {}
+    rows = await pool.fetch("select * from center_accounts where status='working' and farm_enabled")
+    if not rows: return {}
+    ids = [r["id"] for r in rows]; plan = await plan_cfg(); now = kyiv_now()
+    d0 = now.replace(hour=0, minute=0, second=0, microsecond=0); d1 = d0 + timedelta(days=1)
+    today = {r["account_id"]: r for r in await pool.fetch("""select account_id,
+        count(*) filter (where status='done') as done, count(*) filter (where status='pending') as pending
+        from center_tasks where account_id = any($1) and kind='session' and run_at >= $2 and run_at < $3 group by account_id""", ids, d0, d1)}
+    nxt = {r["account_id"]: r["n"] for r in await pool.fetch("""select account_id, min(run_at) as n from center_tasks
+        where account_id = any($1) and kind='session' and status='pending' and run_at > now() group by account_id""", ids)}
+    com = {r["account_id"]: r["n"] for r in await pool.fetch("select account_id, count(*) as n from center_logs where kind='comment' and account_id = any($1) group by account_id", ids)}
+    last = {r["account_id"]: r for r in await pool.fetch("select distinct on (account_id) account_id, ts, text from center_logs where kind='comment' and account_id = any($1) order by account_id, ts desc", ids)}
+    out = {}
+    for r in rows:
+        fa = plan_for(r, plan)["funnel_activity"]; ws = r["wstate"] or {}; t = today.get(r["id"])
+        wait = 0
+        if r["moved_at"]: wait = max(0, fa["start_after_days"] - (now.date() - r["moved_at"].astimezone(KYIV).date()).days)
+        out[r["id"]] = {"enabled": bool(fa["enabled"]), "paused": bool(ws.get("fa_off")), "starts_in_days": wait, "channels": len(r["channels"] or []),
+                        "today_done": int(t["done"]) if t else 0, "today_pending": int(t["pending"]) if t else 0,
+                        "next_run": nxt[r["id"]].isoformat() if nxt.get(r["id"]) else None, "comments_total": int(com.get(r["id"], 0)),
+                        "last_comment_at": last[r["id"]]["ts"].isoformat() if last.get(r["id"]) else None,
+                        "last_comment": (last[r["id"]]["text"] or "")[:140] if last.get(r["id"]) else None}
+    return out
 
 
 # ───────────── данные аккаунта ─────────────
@@ -1133,6 +1167,7 @@ async def h_funnel(aid: int):
     await pool.execute("""update center_accounts set status='working', farm_enabled=true, warmup_enabled=false, moved_at=now(),
         funnel_warmup_until=now() + make_interval(days => $2) where id=$1""", aid, days)
     await pool.execute("delete from center_tasks where account_id=$1 and status='pending'", aid)
+    _kick_funnel()
     await log(aid, "info", f"перенесён в основную воронку (в боте №{FUNNEL_BASE + aid}); обычный прогрев в воронке {days} дн.")
     await event(aid, f"Перенесён в <b>основную воронку</b>. В боте появится как «Аккаунт {FUNNEL_BASE + aid}» в течение минуты, обычный прогрев — {days} дн.", "done")
     return J(pub(await get_acc(aid)))
@@ -1140,7 +1175,7 @@ async def h_funnel(aid: int):
 async def h_delete(aid: int):
     acc = await get_acc(aid)
     if acc["status"] == "working": raise HTTPException(400, "аккаунт работает в воронке — сначала смени статус (напр. «пауза») и подожди минуту")
-    await pool.execute("delete from center_accounts where id=$1", aid); return J({"ok": True})
+    await pool.execute("delete from center_accounts where id=$1", aid); _kick_funnel(); return J({"ok": True})
 
 async def h_settings_get():
     _ncache["v"] = None
