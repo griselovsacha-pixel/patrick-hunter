@@ -118,6 +118,10 @@
       const d = document.createElement('div'); d.className = 'ph-m ' + (m.role === 'user' ? 'u' : 'a') + (m.err ? ' err' : '');
       if (m.role === 'user') d.textContent = m.content; else d.innerHTML = md(m.content);
       box.appendChild(d);
+      if (m.proposal) {
+        const c = document.createElement('div'); c.className = 'ph-m a ph-wide'; box.appendChild(c);
+        if (m.applied) c.innerHTML = '<span class="ph-ok">✓ Применено.</span>'; else showProposal(m.proposal, c, () => { m.applied = true; save(); });
+      }
       if (m.meta) { const t = document.createElement('div'); t.className = 'ph-meta'; t.textContent = m.meta; box.appendChild(t); }
     });
     const h = el('ph-hello');
@@ -136,7 +140,7 @@
     thinking(true, 'chat');
     try {
       const r = await call('/chat', { messages: S.msgs.filter(m => !m.err).slice(-12).map(m => ({ role: m.role, content: m.content })), page: pageCtx() });
-      S.msgs.push({ role: 'assistant', content: r.answer || '…', meta: r.tools && r.tools.length ? 'использовал данные: ' + r.tools.join(', ') : '' });
+      S.msgs.push({ role: 'assistant', content: r.answer || '…', meta: r.tools && r.tools.length ? 'использовал данные: ' + r.tools.join(', ') : '', proposal: r.proposal || null });
     } catch (e) { S.msgs.push({ role: 'assistant', content: 'Не вышло: ' + e.message, err: true }); }
     thinking(false); save(); drawMsgs();
   }
@@ -224,30 +228,33 @@
     } catch (e) { res.innerHTML = `<div class="ph-note">Не вышло: ${esc(e.message)}</div>`; }
     thinking(false); btn.disabled = false;
   }
-  function showProposal(r) {
-    S.proposal = r; const res = el('ph-res');
-    const chg = (r.changes || []).map(c => `<tr><td>${esc(c.label)}</td><td>${esc(c.from)}</td><td>${esc(c.to)}</td></tr>`).join('');
+  function showProposal(r, host, done) {
+    S.proposal = r; const res = host || el('ph-res');
+    const chg = (r.changes || []).map(c => `<tr class="${c.danger ? 'dng' : ''}"><td>${esc(c.label)}</td><td>${esc(c.from)}</td><td>${esc(c.to)}</td></tr>`).join('');
     const funnel = r.target === 'funnel';
     res.innerHTML = `<div class="ph-res"><span class="ph-risk ${esc(r.risk)}">${esc(RISK[r.risk] || r.risk)}</span>
       <div>${md(r.summary)}</div>
       ${r.reasoning && r.reasoning.length ? `<h5>Почему так</h5><ul>${r.reasoning.map(x => `<li>${inl(x)}</li>`).join('')}</ul>` : ''}
       ${r.warnings && r.warnings.length ? `<h5>Проверь</h5><ul class="warn">${r.warnings.map(x => `<li>${inl(x)}</li>`).join('')}</ul>` : ''}
       <h5>Что изменится</h5>${chg ? `<table class="ph-chg"><thead><tr><th>Параметр</th><th>Было</th><th>Станет</th></tr></thead><tbody>${chg}</tbody></table>` : '<p class="ph-hello">Изменений нет — текущие настройки уже подходят.</p>'}
+      ${r.danger ? '<label class="ph-chk ph-dng"><input type="checkbox" data-dng> Понимаю: среди действий есть необратимые (удаление / вывод звёзд)</label>' : ''}
       <div class="ph-acts">
         ${r.target === 'command' ? (r.empty ? '' : '<button class="ph-pri" data-a="save" type="button">Применить всё</button>') : funnel ? '<button class="ph-pri" data-a="start" type="button">Применить и запустить прогрев</button>'
                  : `<button class="ph-pri" data-a="${r.can_start ? 'start' : 'save'}" type="button">${r.can_start ? 'Применить и запустить прогрев' : 'Применить'}</button>${r.can_start ? '<button class="ph-sec" data-a="save" type="button">Только применить</button>' : ''}`}
         <button class="ph-sec" data-a="no" type="button">Отмена</button></div></div>`;
     res.querySelectorAll('[data-a]').forEach(b => b.onclick = () => {
-      if (b.dataset.a === 'no') { res.innerHTML = ''; return; } apply(r, b.dataset.a === 'start');
+      if (b.dataset.a === 'no') { res.innerHTML = ''; return; }
+      const cb = res.querySelector('[data-dng]'); if (cb && !cb.checked) { cb.parentNode.style.outline = '1px solid #c55'; return; }
+      apply(r, b.dataset.a === 'start', res, done);
     });
     el('ph-body').scrollTop = el('ph-body').scrollHeight;
   }
-  async function apply(r, start) {
-    const res = el('ph-res'); res.querySelectorAll('button').forEach(b => b.disabled = true);
+  async function apply(r, start, host, done) {
+    const res = host || el('ph-res'); res.querySelectorAll('button').forEach(b => b.disabled = true);
     try {
       const a = await call('/setup/apply', { token: r.token, start: !!start });
       res.innerHTML = `<div class="ph-note"><span class="ph-ok">${a.errors && a.errors.length ? 'Применено частично.' : '✓ Применено.'}</span> ${a.started ? 'Прогрев запущен.' : ''}${a.errors && a.errors.length ? ' Ошибки: ' + esc(a.errors.join('; ')) : ''}${a.start_error ? ' Прогрев не запущен: ' + esc(a.start_error) : ''}</div>`;
-      refreshHost();
+      if (done) done(); refreshHost();
     } catch (e) { res.innerHTML = `<div class="ph-note">Не применилось: ${esc(e.message)}</div>`; }
   }
   function refreshHost() {   // обновить страницу-хозяина, чтобы увидеть новые настройки
