@@ -125,3 +125,8 @@
   .ph-ai *,.ph-ai *::before,.ph-ai *::after{animation:none!important;transition:none!important}
 }
 @media print{.ph-ai{display:none}}
+
+.ph-m.ph-wide{max-width:100%;width:100%;padding:0;background:none;border:0}
+.ph-m.ph-wide .ph-res{margin-top:0}
+.ph-chg tr.dng td{color:#e5655f!important}
+.ph-dng{border-radius:8px;padding:6px 8px;border:1px dashed #c55}
