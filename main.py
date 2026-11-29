@@ -114,6 +114,8 @@ async def run_account(acc: PatrickAccount):
 FUNNEL_MAX_ACCOUNTS = int(os.getenv("FUNNEL_MAX_ACCOUNTS", "5"))   # потолок по памяти Render (512 МБ)
 FUNNEL_SYNC_SEC = int(os.getenv("FUNNEL_SYNC_SEC", "60"))
 _funnel_warned: set = set()
+_funnel_kick = asyncio.Event()      # «В воронку» в центре аккаунтов будит синхронизацию сразу
+accounts_center.on_funnel_change = lambda: _funnel_kick.set()
 
 
 def _center_client(row):
@@ -175,6 +177,7 @@ async def _funnel_remove(acc):
 
 async def funnel_sync_loop():
     await asyncio.sleep(25)
+    kicked = False
     while True:
         try:
             if accounts_center.ready():
@@ -200,12 +203,16 @@ async def funnel_sync_loop():
                         break
                     await _funnel_add(r)
                     have.add(r["id"])
-                    await asyncio.sleep(random.uniform(5, 15))     # не поднимаем сразу пачку
+                    await asyncio.sleep(random.uniform(1, 3) if kicked else random.uniform(5, 15))     # не поднимаем сразу пачку
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.exception("Воронка: ошибка синхронизации: %s", e)
-        await asyncio.sleep(FUNNEL_SYNC_SEC)
+        try:
+            await asyncio.wait_for(_funnel_kick.wait(), FUNNEL_SYNC_SEC)
+        except asyncio.TimeoutError:
+            pass
+        kicked = _funnel_kick.is_set(); _funnel_kick.clear()
 
 
 @asynccontextmanager
@@ -370,6 +377,8 @@ async def _center_meta() -> dict:
                     "funnel_until": m["funnel_warmup_until"].isoformat() if m.get("funnel_warmup_until") else None,
                     "registered_at": str(m["registered_at"]) if m.get("registered_at") else None,
                 }
+        for cid, act in (await accounts_center.funnel_activity_info()).items():
+            out.setdefault(accounts_center.FUNNEL_BASE + cid, {})["activity"] = act
     except Exception as e:
         logger.debug("center meta: %r", e)
     return out
