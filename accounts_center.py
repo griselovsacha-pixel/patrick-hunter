@@ -101,7 +101,7 @@ DEFAULT_GEMINI = {"enabled": True, "model": "", "temperature": 0.9,
 
 notifier = center_notify.Notifier()
 DEFAULT_NOTIFY = {"enabled": True, "task_results": True, "plan": True, "comments": True, "monitor": True,
-                  "monitor_interval_min": 10, "heartbeat_min": 0, "digest": True, "digest_hour": 23}
+                  "monitor_interval_min": 10, "heartbeat_min": 0, "digest": True, "digest_hour": 23, "spam_check_days": 3}
 _ncache = {"t": 0.0, "v": None}
 MON: dict = {}                 # id -> состояние монитора (в памяти)
 _ALOCKS: dict = {}             # id -> asyncio.Lock: одно подключение к аккаунту за раз (монитор / задачи / ручные действия)
@@ -140,6 +140,7 @@ alter table center_logs enable row level security;
 alter table center_tasks enable row level security;
 alter table center_settings enable row level security;
 alter table center_accounts add column if not exists ai_plan jsonb default '{}'::jsonb;
+alter table center_accounts add column if not exists appeal jsonb default '{}'::jsonb;
 """
 COUNTRY = {"1": "US/CA", "7": "RU/KZ", "380": "UA", "886": "TW", "86": "CN", "44": "GB", "91": "IN",
            "62": "ID", "55": "BR", "90": "TR", "84": "VN", "49": "DE", "33": "FR", "48": "PL", "375": "BY"}
@@ -458,7 +459,10 @@ async def save_new(c, proxy, lang, label=None, extra=None):
         returning id""", (label or "").strip() or me.first_name or str(me.id), me.phone, me.id, sess, lang or "ru",
         guess_country(me.phone or ""), proxy or None, bool(proxy), c.api_id, c.api_hash, dev,
         parse_date(extra.get("registered_at")), (extra.get("notes") or "").strip() or None)
-    await collect_info(aid, c); await log(aid, "info", "аккаунт добавлен"); await c.disconnect()
+    try: await collect_info(aid, c, spam=True)                    # при добавлении: сразу проверяем спамблок
+    except Exception as e:
+        logger.warning("save_new: спамблок не проверен: %r", e); await collect_info(aid, c)
+    await log(aid, "info", "аккаунт добавлен"); await c.disconnect()
     await event(aid, "Аккаунт <b>добавлен</b> в центр.", "ok")
     return aid
 
@@ -800,6 +804,200 @@ async def runner_loop():
         await asyncio.sleep(30)
 
 
+# ───────────── снятие спамблока: мастер апелляции в @SpamBot ─────────────
+# Принцип: бот ведёт переписку с @SpamBot шаг за шагом (кнопка «это ошибка» → текст жалобы), на проверке «я не робот»
+# ОСТАНАВЛИВАЕТСЯ и отдаёт ссылку/сообщение человеку. Проверку не обходит. Любое неизвестное состояние — стоп с показом
+# сообщения и кнопок бота, дальше решает человек. Текст жалобы отправляется не чаще раза в 72 часа.
+APPEAL_CASES = {
+    "generic": "Общий случай (подходит чаще всего)",
+    "new_account": "Новый аккаунт / номер из «строгого» региона (например +86)",
+    "joined_channels": "Ограничение после вступления в каналы",
+    "no_contacts": "Не могу писать тем, кого нет в контактах",
+    "temporary": "Временное ограничение (указана дата окончания)",
+    "short": "Короткий нейтральный",
+    "followup": "Повторное обращение (через несколько дней)",
+}
+# Тексты намеренно утверждают только то, что обычно правда для прогреваемого аккаунта (нет рассылок и рекламы),
+# и не выдумывают подробностей. Проверьте, что они соответствуют реальности вашего аккаунта, и правьте в окне мастера.
+APPEAL_TEXTS = {
+    "generic": {
+        "en": "Hello! My account has been limited by the anti-spam system, and I believe this is a mistake. I have not sent bulk, repeated or unsolicited messages, and I have not advertised anything. Please review the restriction and lift it. Thank you for your time!",
+        "ru": "Здравствуйте! Мой аккаунт ограничен антиспам-системой, но я считаю, что это ошибка. Я не отправлял(а) массовых, повторяющихся или нежелательных сообщений и ничего не рекламировал(а). Пожалуйста, проверьте ограничение и снимите его. Спасибо за внимание!",
+        "uk": "Вітаю! Мій акаунт обмежено антиспам-системою, але я вважаю, що це помилка. Я не надсилав(ла) масових, повторюваних чи небажаних повідомлень і нічого не рекламував(ла). Будь ласка, перевірте обмеження та зніміть його. Дякую за увагу!"},
+    "new_account": {
+        "en": "Hello! I started using this account only recently, and the restriction appeared almost immediately, before I had written to any people I do not know. I believe my phone number or the new login was flagged automatically by mistake. I have not sent bulk or unsolicited messages and have not advertised anything. I would be grateful if you could review the account and remove the limit. Thank you!",
+        "ru": "Здравствуйте! Я начал(а) пользоваться этим аккаунтом совсем недавно, и ограничение появилось почти сразу, ещё до того, как я писал(а) незнакомым людям. Думаю, мой номер телефона или новый вход были отмечены автоматически по ошибке. Я не отправлял(а) массовых или нежелательных сообщений и ничего не рекламировал(а). Буду благодарен(на), если вы проверите аккаунт и снимете ограничение. Спасибо!",
+        "uk": "Вітаю! Я почав(ла) користуватися цим акаунтом зовсім нещодавно, і обмеження з'явилося майже одразу, ще до того, як я писав(ла) незнайомим людям. Вважаю, що мій номер телефону або новий вхід було позначено автоматично помилково. Я не надсилав(ла) масових чи небажаних повідомлень і нічого не рекламував(ла). Буду вдячний(на), якщо ви перевірите акаунт і зніміть обмеження. Дякую!"},
+    "joined_channels": {
+        "en": "Hello! Shortly after I joined several public channels to follow topics I am interested in, my account was limited. I believe joining channels triggered the anti-spam filter automatically. I have not sent bulk or unsolicited messages and have not advertised anything. Please review the restriction and remove it. Thank you!",
+        "ru": "Здравствуйте! Вскоре после того, как я подписался(лась) на несколько публичных каналов по интересующим меня темам, мой аккаунт был ограничен. Думаю, фильтр сработал автоматически из-за вступлений в каналы. Я не отправлял(а) массовых или нежелательных сообщений и ничего не рекламировал(а). Пожалуйста, проверьте ограничение и снимите его. Спасибо!",
+        "uk": "Вітаю! Невдовзі після того, як я підписався(лась) на кілька публічних каналів за цікавими мені темами, мій акаунт було обмежено. Вважаю, що фільтр спрацював автоматично через вступ до каналів. Я не надсилав(ла) масових чи небажаних повідомлень і нічого не рекламував(ла). Будь ласка, перевірте обмеження та зніміть його. Дякую!"},
+    "no_contacts": {
+        "en": "Hello! My account cannot write to people who are not in my contacts. I have not sent bulk, repeated or unsolicited messages to strangers and have not advertised anything, so I believe the limit was applied by mistake. Please review it and lift the restriction. Thank you!",
+        "ru": "Здравствуйте! Мой аккаунт не может писать людям, которых нет в моих контактах. Я не отправлял(а) незнакомым людям массовых, повторяющихся или нежелательных сообщений и ничего не рекламировал(а), поэтому считаю, что ограничение выдано по ошибке. Пожалуйста, проверьте его и снимите. Спасибо!",
+        "uk": "Вітаю! Мій акаунт не може писати людям, яких немає в моїх контактах. Я не надсилав(ла) незнайомим людям масових, повторюваних чи небажаних повідомлень і нічого не рекламував(ла), тому вважаю, що обмеження видано помилково. Будь ласка, перевірте його та зніміть. Дякую!"},
+    "temporary": {
+        "en": "Hello! My account shows a temporary limit. I understand the anti-spam rules and have not sent bulk or unsolicited messages. I would appreciate it if you could review my case and, if possible, lift the limit earlier. Thank you for your help!",
+        "ru": "Здравствуйте! На моём аккаунте указано временное ограничение. Я знаю правила антиспама и не отправлял(а) массовых или нежелательных сообщений. Буду признателен(на), если вы рассмотрите мой случай и, по возможности, снимете ограничение раньше срока. Спасибо за помощь!",
+        "uk": "Вітаю! На моєму акаунті вказано тимчасове обмеження. Я знаю правила антиспаму і не надсилав(ла) масових чи небажаних повідомлень. Буду вдячний(на), якщо ви розглянете мій випадок і, за можливості, знімете обмеження раніше строку. Дякую за допомогу!"},
+    "short": {
+        "en": "Hello! I believe the limit on my account was applied by mistake: I have not sent spam or bulk/unsolicited messages. Please review it. Thank you!",
+        "ru": "Здравствуйте! Считаю, что ограничение на моём аккаунте выдано по ошибке: я не отправлял(а) спам и массовые/нежелательные сообщения. Пожалуйста, проверьте. Спасибо!",
+        "uk": "Вітаю! Вважаю, що обмеження на моєму акаунті видано помилково: я не надсилав(ла) спам і масові/небажані повідомлення. Будь ласка, перевірте. Дякую!"},
+    "followup": {
+        "en": "Hello! I am following up on my earlier request about the restriction on my account. Since then I have not sent bulk or unsolicited messages and have kept to the rules. I would be grateful for a review. Thank you!",
+        "ru": "Здравствуйте! Возвращаюсь к своему обращению об ограничении аккаунта. С тех пор я не отправлял(а) массовых или нежелательных сообщений и соблюдал(а) правила. Буду благодарен(на) за проверку. Спасибо!",
+        "uk": "Вітаю! Повертаюся до свого звернення щодо обмеження акаунта. Відтоді я не надсилав(ла) масових чи небажаних повідомлень і дотримувався(лась) правил. Буду вдячний(на) за перевірку. Дякую!"},
+}
+K_PREMIUM = ("premium", "премиум", "преміум")
+K_MISTAKE = ("ошибк", "mistake", "помилк", "release me", "освобод", "звільн", "complaint", "жалоб", "скарг", "appeal", "апел")
+K_CAPTCHA = ("робот", "robot", "captcha", "капч", "not a bot", "verify", "verification", "верифик", "human", "человек", "людин")
+K_DONE = ("has been submitted", "was submitted", "has been sent", "жалоба отправлена", "жалоба передана", "передана модератор", "отправлена на рассмотрение",
+          "надіслан", "передано модератор", "will review", "рассмотрят", "розглянуть", "thank you for", "спасибо за", "дякуємо")
+K_ASK = ("describe", "опишите", "опиши", "опишіть", "explain", "tell us", "расскажите", "розкажіть", "write ", "напишите", "напишіть",
+         "free form", "свободной форме", "вільній формі", "one message", "одним сообщением", "в одном сообщении")
+AP_RU = {"free": "спамблок снят", "captcha": "нужна проверка на робота", "mistake": "найдена кнопка «это ошибка»", "ask_text": "бот просит текст жалобы",
+         "submitted": "жалоба отправлена, ждём решения", "unknown": "нужно ваше решение", "limited": "спамблок активен"}
+
+def _btn_kind(b):
+    n = type(b.button).__name__
+    if n in ("KeyboardButtonCallback", "KeyboardButton"): return "click"
+    if "WebView" in n: return "webview"
+    if "Url" in n: return "url"
+    return n
+
+def _snap(m):
+    btns, links = [], []
+    flat = [b for row in (m.buttons or []) for b in row]
+    for i, b in enumerate(flat):
+        url = getattr(b.button, "url", None)
+        btns.append({"i": i, "text": b.text, "kind": _btn_kind(b), "url": url})
+        if url: links.append(url)
+    txt = m.raw_text or ""
+    links += [u for u in re.findall(r"https?://[^\s)>\]]+", txt) if u not in links]
+    return {"id": m.id, "text": txt, "buttons": btns, "links": links, "_flat": flat}
+
+def _pub_snap(sn): return {k: v for k, v in sn.items() if k != "_flat"}
+
+def _mistake_idx(sn):
+    for b in sn["buttons"]:
+        t = (b["text"] or "").lower()
+        if b["kind"] == "click" and any(k in t for k in K_MISTAKE) and not any(k in t for k in K_PREMIUM): return b["i"]
+    return None
+
+def _classify(sn):
+    t = sn["text"].lower()
+    if any(k in t for k in FLOOD_WORDS): return "free"
+    if any(k in t for k in K_CAPTCHA) or any(b["kind"] == "webview" for b in sn["buttons"]): return "captcha"
+    if _mistake_idx(sn) is not None: return "mistake"
+    if any(k in t for k in K_DONE): return "submitted"
+    if any(k in t for k in K_ASK) or (t.rstrip().endswith("?") and not sn["buttons"]): return "ask_text"
+    return "unknown"
+
+async def _latest_bot(c, ent, min_id=0):
+    for x in await c.get_messages(ent, limit=6):
+        if not x.out and x.id > min_id: return x
+    return None
+
+def _sig(m): return (m.id, m.raw_text or "", tuple(b.text for row in (m.buttons or []) for b in row))
+
+async def _wait_change(c, ent, prev_sig, timeout=25):
+    """Ждёт новое или отредактированное сообщение бота (инлайн-кнопки обычно правят то же сообщение)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        await asyncio.sleep(2)
+        m = await _latest_bot(c, ent)
+        if m is not None and _sig(m) != prev_sig:
+            await asyncio.sleep(2)
+            return await _latest_bot(c, ent) or m
+    return None
+
+def _auto_case(acc, bot_text):
+    t = (bot_text or "").lower()
+    if re.search(r"until|temporar|временн|тимчасов|до \d{1,2}[./ ]", t): return "temporary"
+    if "contact" in t or "контакт" in t: return "no_contacts"
+    fresh = acc["created_at"] and datetime.now(timezone.utc) - acc["created_at"] < timedelta(days=21)
+    if (acc["phone"] or "").startswith("86") or fresh: return "new_account"
+    if (acc["wstate"] or {}).get("joined"): return "joined_channels"
+    return "generic"
+
+def _auto_lang(acc): return "en"        # модераторы читают английский надёжнее; в окне мастера язык можно сменить
+
+async def _save_appeal(aid, **kw):
+    kw["updated_at"] = time.time()
+    await pool.execute("update center_accounts set appeal = coalesce(appeal,'{}'::jsonb) || $2::jsonb where id=$1", aid, kw)
+
+async def appeal_run(c, acc, body):
+    aid, cmd, actions = acc["id"], (body.get("cmd") or "auto"), []
+    ent = await c.get_entity("SpamBot")
+    cur = await _latest_bot(c, ent)
+    ap = acc["appeal"] or {}
+    if cmd == "start" or cur is None:
+        prev = _sig(cur) if cur else (0, "", ())
+        await c.send_message(ent, "/start"); actions.append("отправлено /start")
+        cur = await _wait_change(c, ent, prev) or cur
+        if cur is None: raise RuntimeError("@SpamBot не ответил, попробуйте позже")
+    sent_text = None; clicked = set()
+
+    async def do_click(sn, i):
+        b = sn["_flat"][i]
+        if sn["buttons"][i]["kind"] != "click": raise HTTPException(400, "эта кнопка — ссылка или веб-форма: откройте её вручную по ссылке из окна")
+        prev = _sig(cur_msg[0]); await b.click(); actions.append(f"нажата кнопка «{sn['buttons'][i]['text']}»")
+        cur_msg[0] = await _wait_change(c, ent, prev) or cur_msg[0]
+
+    async def do_text(text, case, lang):
+        nonlocal sent_text
+        if ap.get("text_sent_at") and time.time() - ap["text_sent_at"] < 72 * 3600 and not body.get("force"):
+            raise HTTPException(400, f"жалоба уже отправлялась {int((time.time() - ap['text_sent_at']) // 3600)} ч назад. Повтор раньше 72 ч может продлить ограничение; если уверены — отправьте с галочкой «всё равно»")
+        prev = _sig(cur_msg[0]); await c.send_message(ent, text); sent_text = text
+        actions.append(f"отправлен текст жалобы ({case}/{lang}, {len(text)} симв.)")
+        await _save_appeal(aid, text_sent_at=time.time(), case=case)
+        cur_msg[0] = await _wait_change(c, ent, prev) or cur_msg[0]
+
+    cur_msg = [cur]
+    if cmd.startswith("click:"):
+        await do_click(_snap(cur_msg[0]), int(cmd.split(":")[1]))
+    elif cmd == "text":
+        t = (body.get("text") or "").strip()
+        if len(t) < 20: raise HTTPException(400, "текст жалобы слишком короткий")
+        await do_text(t, body.get("case") or "custom", body.get("lang") or "-")
+    elif cmd in ("start", "auto"):
+        for _ in range(6):                                   # не больше 6 действий за запуск
+            sn = _snap(cur_msg[0]); st = _classify(sn)
+            if st == "mistake":
+                i = _mistake_idx(sn)
+                if sn["buttons"][i]["text"] in clicked: break
+                clicked.add(sn["buttons"][i]["text"]); await do_click(sn, i); continue
+            if st == "ask_text" and sent_text is None:
+                case = body.get("case") or _auto_case(acc, sn["text"]); lang = body.get("lang") or _auto_lang(acc)
+                await do_text((body.get("text") or "").strip() or APPEAL_TEXTS[case][lang], case, lang); continue
+            break
+    sn = _snap(cur_msg[0]); st = _classify(sn)
+    spam = acc["spam_status"]
+    if st == "free" and spam != "free":
+        await pool.execute("update center_accounts set spam_status='free', spam_text=$2, spam_checked_at=now() where id=$1", aid, sn["text"][:400]); spam = "free"
+        await log(aid, "info", "спамблок снят (ответ @SpamBot)"); await event(aid, "<b>Спамблок снят</b> — @SpamBot подтвердил, что ограничений нет.", "done")
+    await _save_appeal(aid, state=st, bot_text=sn["text"][:500], **({"submitted_at": time.time()} if st == "submitted" else {}))
+    if actions: await log(aid, "info", "апелляция: " + "; ".join(actions) + f" → {AP_RU.get(st, st)}")
+    if cmd != "status":
+        links = "\n".join(esc(u) for u in sn["links"][:3])
+        if st == "captcha": await event(aid, "<b>Нужна проверка на робота</b> в @SpamBot — пройдите её сами" + (f":\n{links}" if links else " (откройте этот аккаунт в Telegram → @SpamBot).") + "\nПотом в центре нажмите «Я прошёл проверку — продолжить».", "crit", key="appeal-captcha", ttl=900)
+        elif st == "submitted": await event(aid, "Жалоба на спамблок <b>отправлена</b>. Результат придёт после перепроверки (монитор проверит через 12 ч).", "ok")
+        elif st == "unknown": await event(aid, f"Мастер остановился: нужно ваше решение.\n«{esc(sn['text'][:300])}»", "warn", key="appeal-unknown", ttl=900)
+    return {"state": st, "state_ru": AP_RU.get(st, st), "bot": _pub_snap(sn), "actions": actions, "spam_status": spam, "sent_text": sent_text}
+
+async def h_appeal(aid: int, req: Request):
+    try: body = await req.json()
+    except Exception: body = {}
+    acc = await get_acc(aid)
+    if acc["status"] in ("dead", "banned"): raise HTTPException(400, "аккаунт мёртв — снимать спамблок бессмысленно")
+    async with session_of(acc) as c:
+        return J(await appeal_run(c, acc, body))
+
+async def h_appeal_texts():
+    return J({"cases": APPEAL_CASES, "texts": APPEAL_TEXTS})
+
+
 # ───────────── монитор: проверка живости каждые N минут ─────────────
 def mon_state(aid):
     return MON.setdefault(aid, {"fails": 0, "dead_n": 0, "miss": 0, "bot_dead": False, "flood_alert": 0.0})
@@ -883,14 +1081,17 @@ async def monitor_one(acc):
             logger.info("[monitor] #%s жив, %d мс, прокси %s", aid, ms, px)
             await _recovered(acc, m, "Подключение (прокси)" if acc["proxy_on"] else "Подключение")
             last = acc["spam_checked_at"]
-            if not last or datetime.now(timezone.utc) - last > timedelta(hours=6):          # спамблок раз в 6 часов
+            ap = (acc["appeal"] if "appeal" in acc.keys() else None) or {}
+            waiting = bool(ap.get("submitted_at")) and time.time() - ap["submitted_at"] < 5 * 86400 and acc["spam_status"] == "limited"
+            every = timedelta(hours=12) if waiting else timedelta(days=(await notify_cfg())["spam_check_days"])   # раз в 3 дня; после жалобы — каждые 12 ч
+            if not last or datetime.now(timezone.utc) - last > every:                         # «не проверяли» = при старте / после запуска прогрева
                 st, txt = await asyncio.wait_for(check_spam(c), 60)
                 await pool.execute("update center_accounts set spam_status=$2, spam_text=$3, spam_checked_at=now() where id=$1", aid, st, txt)
                 logger.info("[monitor] #%s спамблок: %s", aid, st)
                 if acc["spam_status"] in ("free", "limited") and acc["spam_status"] != st:
                     await log(aid, "info", f"монитор: спамблок {acc['spam_status']} → {st}")
                     if st == "limited": await event(aid, f"<b>Получен СПАМБЛОК</b>\n{esc(txt[:300])}\nКомментарии для аккаунта отключены.", "warn")
-                    else: await event(aid, "<b>Спамблок снят</b> — аккаунт снова чист.", "ok")
+                    else: await event(aid, "<b>Спамблок снят</b> — аккаунт снова чист.", "done"); await _save_appeal(aid, state="free")
         except asyncio.CancelledError: raise
         except DEAD_ERRORS as e: await mark_dead(acc, repr(e))
         except errors.FloodWaitError as e:
@@ -1096,7 +1297,8 @@ async def start_warm(aid):
         raise HTTPException(400, "прогрев уже завершён. Чтобы повторить с дня 1 — «С нуля»; чтобы работать дальше — «В воронку»")
     if not acc["channels"]: await auto_channels(aid, quiet=True)
     await pool.execute("""update center_accounts set status='warming', warmup_enabled=true,
-        warmup_started_at=coalesce(warmup_started_at, now()) where id=$1""", aid)
+        warmup_started_at=coalesce(warmup_started_at, now()),
+        spam_checked_at=case when status='new' then null else spam_checked_at end where id=$1""", aid)
 
 async def h_warm(aid: int, act: str):
     acc = await get_acc(aid)
@@ -1193,7 +1395,8 @@ async def h_settings_put(req: Request):
         for k in ("enabled", "task_results", "plan", "comments", "monitor", "digest"): n[k] = bool(n.get(k))
         n["monitor_interval_min"] = _clamp(n.get("monitor_interval_min"), 5, 120, 10)
         n["heartbeat_min"] = _clamp(n.get("heartbeat_min"), 0, 1440, 0)
-        n["digest_hour"] = _clamp(n.get("digest_hour"), 0, 23, 23); d["notify"] = n
+        n["digest_hour"] = _clamp(n.get("digest_hour"), 0, 23, 23)
+        n["spam_check_days"] = _clamp(n.get("spam_check_days"), 1, 30, 3); d["notify"] = n
     for k in ("plan", "gemini", "notify"):
         if k in d: await pool.execute("insert into center_settings(key,value) values($1,$2) on conflict(key) do update set value=excluded.value", k, d[k])
     return await h_settings_get()
@@ -1306,6 +1509,7 @@ def setup(app, check_auth):
     add("", h_list, "GET")
     add("/settings", h_settings_get, "GET"); add("/settings", h_settings_put, "PUT")
     add("/gemini/test", h_gem_test, "POST"); add("/bulk/start", h_bulk_start, "POST")
+    add("/appeal/texts", h_appeal_texts, "GET"); add("/{aid:int}/spam/appeal", h_appeal, "POST")
     add("/notify/test", h_notify_test, "POST"); add("/monitor/run", h_monitor_run, "POST")
     add("/login/phone", h_phone, "POST"); add("/login/code", h_code, "POST")
     add("/login/qr", h_qr, "POST"); add("/login/qr/poll", h_qr_poll, "GET")
