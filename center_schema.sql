@@ -1,7 +1,5 @@
--- Центр аккаунтов: таблицы center_*. ЗАПУСКАТЬ НЕ ОБЯЗАТЕЛЬНО — модуль создаёт их сам при старте.
--- Основная таблица проекта `accounts` и файл schema.sql НЕ меняются.
--- Если раньше ты запускал старый schema.sql центра и создал таблицы accounts/account_logs/warmup_tasks/settings —
--- они не нужны (а `accounts` мог конфликтовать с таблицей бота): проверь и удали лишнее вручную.
+-- Центр аккаунтов: таблицы center_*. Запускать НЕ обязательно — модуль создаёт и обновляет их сам при старте.
+-- Основная таблица проекта `accounts` и schema.sql НЕ затрагиваются.
 
 create table if not exists center_settings(key text primary key, value jsonb not null default '{}'::jsonb);
 create table if not exists center_accounts(
@@ -30,4 +28,6 @@ create index if not exists center_tasks_acc on center_tasks(account_id, run_at d
 alter table center_accounts enable row level security;
 alter table center_logs enable row level security;
 alter table center_tasks enable row level security;
-alter table center_settings enable row level security;;
+alter table center_settings enable row level security;
+alter table center_accounts add column if not exists ai_plan jsonb default '{}'::jsonb;
+alter table center_accounts add column if not exists appeal jsonb default '{}'::jsonb;;
