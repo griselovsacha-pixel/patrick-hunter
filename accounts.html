@@ -171,7 +171,7 @@ function acc(m){const a=A();if(!a){m.innerHTML='<p class="mu">Выбери ак�
    ${a.last_error?`<p class="bad">Последняя ошибка: ${esc(a.last_error)}</p>`:''}
    <div class="tabs">${[['info','Обзор'],['profile','Профиль'],['warm','Прогрев'],['access','Прокси и доступ'],['logs','Логи']].map(([k,t])=>`<button class="${sub===k?'on':''}" onclick="sub='${k}';draw()">${t}</button>`).join('')}</div><div id="sub"></div>`;
   const _t=({info:tInfo,profile:tProfile,warm:tWarm,access:tAccess,logs:tLogs}[sub])(a,$('#sub'));
-  if(sub==='info')autosave($('#sub .card:last-child'),infoBody);
+  if(sub==='info'){autosave($('#sub .grid .card:last-child'),infoBody);if($('#appeal'))initAppeal()}
   if(sub==='profile')autosave($('#sub'),profileBody);
   if(sub==='access')autosave($('#sub .card:last-child'),()=>({status:$('#p_st').value}))}
 async function doRefresh(id,spam){toast('Подключаюсь…');await run(()=>post(`/${id}/refresh?spam=${spam}`),'Обновлено');load()}
@@ -189,7 +189,44 @@ function tInfo(a,e){e.innerHTML=`<div class="grid"><div class="card"><dl class="
   ${a.spam_status==='limited'&&a.spam_text?`<p class="mu">Ответ @SpamBot: ${esc(a.spam_text)}</p>`:''}</div>
   <div class="card">${field('f_label','Название',a.label||'')}<label>Язык</label><select id="f_lang">${['ru','uk','en'].map(l=>`<option ${a.lang===l?'selected':''}>${l}</option>`).join('')}</select>
   ${field('f_country','Страна',a.country||'')}${field('f_reg','Дата регистрации в Telegram (от продавца)',(a.registered_at||'').slice(0,10),'date')}
-  <label>Заметки</label><textarea id="f_notes">${esc(a.notes)}</textarea><div class="row" style="margin-top:10px"><button class="pri" onclick="saveInfo()">Сохранить</button></div></div></div>`}
+  <label>Заметки</label><textarea id="f_notes">${esc(a.notes)}</textarea><div class="row" style="margin-top:10px"><button class="pri" onclick="saveInfo()">Сохранить</button></div></div></div>${appealCard(a)}`}
+/* ── снятие спамблока (мастер апелляции в @SpamBot) ── */
+let APT=null;
+const AP_RU={free:'спамблок снят ✓',captcha:'нужна проверка на робота',mistake:'найдена кнопка «это ошибка»',ask_text:'бот просит текст жалобы',submitted:'жалоба отправлена — ждём решения',unknown:'нужно ваше решение',limited:'спамблок активен'};
+const safeUrl=u=>/^https?:\/\//i.test(u||'')?u:'#';
+function appealCard(a){const ap=a.appeal||{};if(a.spam_status!=='limited'&&!ap.state)return '';
+ return `<div class="card" id="appeal" style="margin-top:14px"><div class="row" style="justify-content:space-between"><b>Снятие спамблока</b><span class="mu">${ap.state?esc(AP_RU[ap.state]||ap.state)+(ap.updated_at?' · '+fdt(ap.updated_at*1000):''):'ещё не начато'}</span></div>
+ <p class="mu" style="margin:6px 0 10px">Мастер сам пройдёт шаги в @SpamBot: «это ошибка» → текст жалобы. На проверке «я не робот» он остановится: её проходите вы сами (ссылка появится ниже, либо откройте аккаунт в Telegram → @SpamBot), затем нажмите «Я прошёл проверку — продолжить». Повторная жалоба раньше чем через 72 ч заблокирована, чтобы не продлить ограничение.</p>
+ <div class="row"><button class="pri" onclick="appeal('start')">▶ Начать процедуру</button><button onclick="appeal('auto')">Я прошёл проверку — продолжить</button><button onclick="appeal('status')">Что сейчас говорит бот</button><button onclick="doRefresh(${a.id},1)">Перепроверить спамблок</button></div>
+ <div id="ap_out" style="margin-top:12px"></div>
+ <details style="margin-top:12px"><summary class="mu" style="cursor:pointer">Тексты жалобы: выбрать, править, отправить вручную</summary>
+  <div class="row" style="margin:8px 0"><select id="ap_case"></select><select id="ap_lang"><option value="en">English</option><option value="ru">Русский</option><option value="uk">Українська</option></select></div>
+  <textarea id="ap_text" style="min-height:130px"></textarea>
+  <label class="chk"><input type="checkbox" id="ap_force">всё равно отправить, даже если жалоба подавалась менее 72 ч назад</label>
+  <div class="row" style="margin-top:8px"><button onclick="apSend()">Отправить этот текст в @SpamBot</button></div></details></div>`}
+async function initAppeal(){if(!APT)APT=await run(()=>api('/appeal/texts'));if(!APT||!$('#ap_case'))return;
+ $('#ap_case').innerHTML=Object.entries(APT.cases).map(([k,v])=>`<option value="${k}">${esc(v)}</option>`).join('');
+ const fill=()=>{$('#ap_text').value=(APT.texts[$('#ap_case').value]||{})[$('#ap_lang').value]||''};$('#ap_case').onchange=fill;$('#ap_lang').onchange=fill;fill()}
+async function appeal(cmd,extra={}){const id=sel,o=$('#ap_out');
+ if(cmd==='start'&&!confirm('Запустить процедуру?\nМастер откроет @SpamBot от имени аккаунта, нажмёт «это ошибка» и отправит текст жалобы. Проверку на робота пройдёте вы.'))return;
+ o.innerHTML='<span class="mu">Работаю с @SpamBot… (до минуты)</span>';
+ const r=await run(()=>post(`/${id}/spam/appeal`,{cmd,...extra}));
+ if(!r){o.innerHTML='';return} if(id!==sel)return;
+ const i=accs.findIndex(x=>x.id===id);if(i>=0)accs[i].spam_status=r.spam_status;renderAppeal(r)}
+async function apSend(){const t=$('#ap_text').value.trim();if(t.length<20)return toast('Текст слишком короткий');
+ if(!confirm('Отправить этот текст в @SpamBot от имени аккаунта?'))return;
+ await appeal('text',{text:t,case:$('#ap_case').value,lang:$('#ap_lang').value,force:$('#ap_force').checked})}
+function renderAppeal(r){const o=$('#ap_out'),b=r.bot||{},cls={free:'ok',submitted:'ok',captcha:'bad',unknown:'warn'}[r.state]||'';
+ const hint={captcha:'Пройдите проверку сами (по ссылке ниже или в приложении Telegram: аккаунт → @SpamBot), затем нажмите «Я прошёл проверку — продолжить».',
+  unknown:'Мастер не знает, что делать дальше. Нажмите нужную кнопку ниже или отправьте свой текст жалобы.',
+  submitted:'Жалоба принята. Монитор перепроверит спамблок через 12 часов и пришлёт результат в Telegram.',free:'Ограничений нет.',
+  ask_text:'Бот ждёт текст — нажмите «Я прошёл проверку — продолжить» или отправьте свой текст ниже.'}[r.state]||'';
+ o.innerHTML=`<div class="${cls}" style="font-weight:600">${esc(r.state_ru)}</div>${hint?`<p class="mu" style="margin:4px 0 8px">${hint}</p>`:''}
+  ${r.actions.length?`<div class="mu" style="margin-bottom:8px">Выполнено: ${r.actions.map(esc).join(' → ')}</div>`:''}
+  <div style="white-space:pre-wrap;padding:10px 12px;border:1px solid var(--line);border-radius:10px">${esc(b.text||'(пусто)')}</div>
+  ${(b.buttons||[]).length?`<div class="row" style="margin-top:8px">${b.buttons.map(x=>x.kind==='click'?`<button onclick="appeal('click:${x.i}')">Нажать: ${esc(x.text)}</button>`:`<a class="tag" href="${esc(safeUrl(x.url))}" target="_blank" rel="noopener">↗ ${esc(x.text)}</a>`).join('')}</div>`:''}
+  ${(b.links||[]).length?`<div class="mu" style="margin-top:8px">Ссылки: ${b.links.map(u=>`<a href="${esc(safeUrl(u))}" target="_blank" rel="noopener">${esc(u)}</a>`).join('<br>')}</div>`:''}`}
+
 const infoBody=()=>({label:$('#f_label').value,lang:$('#f_lang').value,country:$('#f_country').value,registered_at:$('#f_reg').value,notes:$('#f_notes').value});
 async function saveInfo(){await run(()=>patch('/'+sel,infoBody()),'Сохранено');load()}
 
@@ -273,7 +310,7 @@ function settings(m){
    <label class="chk"><input type="checkbox" id="n_pl" ${NC.plan?'checked':''}>План на день для каждого аккаунта</label>
    <label class="chk"><input type="checkbox" id="n_mo" ${NC.monitor?'checked':''}>Проверка живости аккаунтов (сессия, прокси, спамблок, flood) — проблемы приходят сразу</label>
    <label class="chk"><input type="checkbox" id="n_dg" ${NC.digest?'checked':''}>Итоги дня</label>
-   <div class="grid">${field('n_int','Проверка живости, раз в N минут (5–120)',NC.monitor_interval_min,'number')}${field('n_dgh','Итоги дня в час (по Киеву)',NC.digest_hour,'number')}${field('n_hb','«Центр жив» каждые N минут (0 = выкл)',NC.heartbeat_min,'number')}</div>
+   <div class="grid">${field('n_int','Проверка живости, раз в N минут (5–120)',NC.monitor_interval_min,'number')}${field('n_dgh','Итоги дня в час (по Киеву)',NC.digest_hour,'number')}${field('n_hb','«Центр жив» каждые N минут (0 = выкл)',NC.heartbeat_min,'number')}${field('n_sp','Проверка спамблока раз в N дней (1–30)',NC.spam_check_days,'number')}</div>
    <div class="row" style="margin-top:8px"><button onclick="testNotify()">Отправить тест</button><button onclick="runMonitor()">Проверить всех сейчас</button><span id="n_res" class="mu"></span></div></div>
   <h3>Активность аккаунтов в воронке</h3><div class="card"><p class="mu" style="margin:0 0 8px">Чтобы аккаунт в боте не выглядел «только ботом»: иногда читает каналы, ставит реакции, редко комментирует. Идёт через сессию бота, в те же зоны времени. Каналы берутся из карточки аккаунта.</p>
    <label class="chk"><input type="checkbox" id="fa_en" ${P.funnel_activity.enabled?'checked':''}>Включить фоновую активность аккаунтов в воронке</label>
@@ -298,7 +335,7 @@ async function saveSettings(){const P={days:num('#p_days'),zones:{},day_plan:{},
   for(const k of ['1','2','default'])P.day_plan[k]={zones:num(`#d_${k}_z`),posts:[num(`#d_${k}_p0`),num(`#d_${k}_p1`)],react:$(`#d_${k}_r`).checked,max_react:num(`#d_${k}_mr`),comment:$(`#d_${k}_c`).checked};
   for(const f in PF){P.profile_days[f]=num('#pd_'+f);P.profile_zones[f]=$('#pz_'+f).value}
   const x=await run(()=>api('/settings',{method:'PUT',body:JSON.stringify({plan:P,gemini:gemForm(),notify:notifyForm()})}),'Сохранено');if(x){SET=x;draw()}}
-const notifyForm=()=>({enabled:$('#n_en').checked,task_results:$('#n_tr').checked,comments:$('#n_cm').checked,plan:$('#n_pl').checked,monitor:$('#n_mo').checked,digest:$('#n_dg').checked,monitor_interval_min:num('#n_int'),digest_hour:num('#n_dgh'),heartbeat_min:num('#n_hb')});
+const notifyForm=()=>({enabled:$('#n_en').checked,task_results:$('#n_tr').checked,comments:$('#n_cm').checked,plan:$('#n_pl').checked,monitor:$('#n_mo').checked,digest:$('#n_dg').checked,monitor_interval_min:num('#n_int'),digest_hour:num('#n_dgh'),heartbeat_min:num('#n_hb'),spam_check_days:num('#n_sp')});
 async function testNotify(){const e=$('#n_res');e.textContent='Отправляю…';try{const r=await post('/notify/test');e.innerHTML=r.ok?'<span class="ok">доставлено ✓ — проверь Telegram</span>':'<span class="bad">не доставлено: '+esc(r.error)+'</span>'}catch(x){e.innerHTML='<span class="bad">'+esc(x.message)+'</span>'}}
 async function runMonitor(){const e=$('#n_res');try{await post('/monitor/run');e.innerHTML='<span class="ok">проверка запущена, результаты придут в Telegram и появятся в «Последний вход ок»</span>'}catch(x){e.innerHTML='<span class="bad">'+esc(x.message)+'</span>'}}
 setInterval(()=>{if(document.hidden)return;if(view==='overview')run(()=>api('')).then(r=>{if(r&&view==='overview'){accs=r;drawSide();draw()}});},30000);
