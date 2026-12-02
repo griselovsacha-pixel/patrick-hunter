@@ -39,6 +39,10 @@ PROMO_ATTEMPT_TIMEOUT_SEC = 45
 
 OK, REJECTED, RETRY = "ok", "rejected", "retry"
 
+# Защита от лавины: не больше N кодов за окно на аккаунт; максимум звёзд за один код.
+RATE_MAX_CODES, RATE_WINDOW_SEC = 6, 600
+MAX_STARS_PER_PROMO = 10.0
+
 
 class PromoHunter:
     def __init__(self, client, core, tg_logger, profile_stats, label: str, db=None):
@@ -125,6 +129,13 @@ class PromoHunter:
         key = code.lower()
         if key in self.activated_promos or key in self.promo_in_progress:
             return
+        if not self._rate_ok():
+            await self.tg_logger.log(
+                f"🛡 Промокод `{code}` пропущен: больше {RATE_MAX_CODES} кодов за {RATE_WINDOW_SEC // 60} мин — "
+                f"похоже на лавину ложных срабатываний", error="лавина кодов")
+            if self.db:
+                await self.db.event("promo_failed", promo_code=code, error_reason="rate limit: code flood")
+            return
         prot = self.core.protection
         # дневной бюджет «горячих» активаций (в ультра-прогреве — малый; в обычном режиме без лимита)
         if prot is not None and not prot.budget_try("hot", high=True):
@@ -160,10 +171,24 @@ class PromoHunter:
 
             if outcome == OK:
                 self.activated_promos.add(key)
-                self.profile_stats.promos_activated_today.append(code)
-                if self.db:
-                    await self.db.event("promo_activated", promo_code=code, stars=2.0)
-                self._spawn(self._post_success_refresh())
+                # Звёзды считаем ТОЛЬКО по реальному росту баланса в профиле.
+                # Раньше тут было stars=2.0 на каждый «успех» — отсюда фантомные 72 ★.
+                before = float(getattr(self.profile_stats, "balance", 0) or 0)
+                after = await self._refresh_balance()
+                delta = round(after - before, 2) if (after is not None and before > 0) else None
+                if delta is not None and delta > 0.001:
+                    gained = min(delta, MAX_STARS_PER_PROMO)
+                    self.profile_stats.promos_activated_today.append(code)
+                    if self.db:
+                        await self.db.event("promo_activated", promo_code=code, stars=gained)
+                else:
+                    reason = "balance unchanged after activation" if delta is not None else "balance not verified"
+                    logger.warning(f"[{self.label}] промо {code}: зачисление не подтверждено ({reason})")
+                    await self.tg_logger.log(
+                        f"⚠️ Промокод `{code}`: бот ответил, но баланс не вырос — в статистику не засчитан",
+                        error="не зачислено")
+                    if self.db:
+                        await self.db.event("promo_failed", promo_code=code, error_reason=reason)
             elif outcome == REJECTED:
                 # Бот явно отказал — больше не пробуем, но и «активированным» не считаем.
                 self.activated_promos.add(key)
@@ -217,7 +242,7 @@ class PromoHunter:
                 return REJECTED
 
             await self._satisfy_sponsor_buttons(resp)
-            await self.tg_logger.log(f"✅ Промокод `{code}` активирован!\n📩 {resp_text[:100]}")
+            await self.tg_logger.log(f"📩 Ответ бота на промокод `{code}` (зачисление проверю по балансу):\n{resp_text[:100]}")
             return OK
 
     async def _satisfy_sponsor_buttons(self, resp):
@@ -235,6 +260,34 @@ class PromoHunter:
                 if any(w in b_text for w in ["подписал", "проверить", "готово", "я подписал", "check"]):
                     await self.core.delay(2, 3, fast=True)
                     await self.core.click_button(b)
+
+    def _rate_ok(self) -> bool:
+        import time
+        now = time.time()
+        self._recent = [t for t in getattr(self, "_recent", []) if now - t < RATE_WINDOW_SEC]
+        if len(self._recent) >= RATE_MAX_CODES:
+            return False
+        self._recent.append(now)
+        return True
+
+    async def _refresh_balance(self):
+        """Читает экран Профиль и возвращает актуальный баланс (None — не удалось)."""
+        try:
+            async with self.core.bot_lock.acquire(high_priority=True):
+                msg = await self.core._open_unlocked()
+                btn = find_button(msg, ["профил", "profile"])
+                if not btn:
+                    return None
+                since = utcnow()
+                await self.core.click_button(btn)
+                resp = await self.core.wait_fresh(since, timeout=6)
+                if not resp:
+                    return None
+                await self.profile_stats.update_from_profile_text(resp.text or "")
+                return float(self.profile_stats.balance)
+        except Exception as e:
+            logger.warning(f"[{self.label}] проверка баланса после промо: {e!r}")
+            return None
 
     async def _post_success_refresh(self):
         """Обновляем реальный баланс ПОСЛЕ активации и вне горячего пути
