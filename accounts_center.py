@@ -13,7 +13,7 @@ pip: telethon asyncpg aiohttp cryptography    (+ opentele — только ес�
 
 Таблицы центра имеют префикс center_ — основная таблица accounts проекта НЕ затрагивается.
 """
-import asyncio, base64, io, json, logging, math, os, random, re, secrets, shutil, tempfile, time, zipfile
+import asyncio, base64, io, json, logging, math, os, random, re, secrets, shutil, sys, tempfile, time, zipfile
 from collections import Counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
@@ -40,6 +40,8 @@ API_HASH = os.getenv("TELEGRAM_API_HASH", "7ca69453a014d6a87d67afe4d9df8284")
 DSN = (os.getenv("DATABASE_URL") or "").strip()
 import gemini_router
 import center_notify
+import activity
+import spamfix
 import html as _html
 GEMINI_KEY = gemini_router.router.configured()   # есть ли ключи (GEMINI_API_KEY / GEMINI_API_KEYS)
 _FKEY = (os.getenv("FERNET_KEY") or "").strip()
@@ -56,7 +58,16 @@ RECENT: list = []
 _runner = None
 _monitor = None
 _check_auth = None
-FLOOD_WORDS = ("no limits", "good news", "свободен от", "вільний від", "не обмежен", "на вашем аккаунте нет ограничений")
+FLOOD_WORDS = ("no limits", "good news", "свободен от", "вільний від", "не обмежен", "на вашем аккаунте нет ограничений", "нет ограничений", "немає обмежень")
+LIMIT_WORDS = ("ограничен", "limited", "unfortunately", "к сожалению", "suspicious", "подозрител", "антиспам", "anti-spam", "обмежен",
+               "на жаль", "restricted", "спам", "spam")
+
+def spam_state(text):
+    """free — ограничений нет; limited — есть; unknown — ответ бота не распознан (тогда прежний статус не трогаем)."""
+    t = (text or "").lower()
+    if any(k in t for k in FLOOD_WORDS): return "free"
+    if any(k in t for k in LIMIT_WORDS): return "limited"
+    return "unknown"
 DEAD_ERRORS = tuple(getattr(errors, n) for n in (
     "AuthKeyUnregisteredError", "AuthKeyDuplicatedError", "SessionRevokedError", "SessionExpiredError",
     "UserDeactivatedError", "UserDeactivatedBanError") if hasattr(errors, n))
@@ -141,6 +152,10 @@ alter table center_tasks enable row level security;
 alter table center_settings enable row level security;
 alter table center_accounts add column if not exists ai_plan jsonb default '{}'::jsonb;
 alter table center_accounts add column if not exists appeal jsonb default '{}'::jsonb;
+alter table center_accounts add column if not exists source text default 'center';          -- center | env (аккаунт из переменной TELEGRAM_SESSION_N)
+alter table center_accounts add column if not exists bot_number int;                         -- номер в боте (для env-аккаунтов — N из переменной)
+alter table center_accounts add column if not exists added_manual date;                      -- дата добавления в воронку, заданная вручную
+alter table center_accounts add column if not exists worked_days_before int default 0;       -- сколько дней проработал до запуска в этой системе
 """
 COUNTRY = {"1": "US/CA", "7": "RU/KZ", "380": "UA", "886": "TW", "86": "CN", "44": "GB", "91": "IN",
            "62": "ID", "55": "BR", "90": "TR", "84": "VN", "49": "DE", "33": "FR", "48": "PL", "375": "BY"}
@@ -160,6 +175,13 @@ async def notify_cfg():
         _ncache.update(t=now, v={**DEFAULT_NOTIFY, **v})
     return _ncache["v"]
 
+def bot_no(a):
+    """Номер аккаунта в боте: для аккаунтов из переменных TELEGRAM_SESSION_N — N, для перенесённых из центра — 100 + id."""
+    try:
+        if a["bot_number"]: return int(a["bot_number"])
+    except (KeyError, TypeError): pass
+    return FUNNEL_BASE + a["id"]
+
 def acc_card(a):
     """Краткая карточка аккаунта для сообщений (без прокси-паролей и сессий)."""
     name = " ".join(x for x in (a["first_name"], a["last_name"]) if x) or a["label"] or f"#{a['id']}"
@@ -168,7 +190,7 @@ def acc_card(a):
     sp = {"free": "чист", "limited": "СПАМБЛОК"}.get(a["spam_status"], "не проверен")
     return (f"👤 {esc(name)}" + (f" · @{esc(a['username'])}" if a["username"] else "") + f" · ID {a['tg_id'] or '—'}\n"
             f"📱 {('+' + esc(a['phone'])) if a['phone'] else '—'} · 2FA: {'есть' if a['has_2fa'] else 'нет' if a['has_2fa'] is not None else '?'}\n"
-            f"📊 {STATUS_RU.get(a['status'], a['status'])}" + (f" · день {d}" if d and a["status"] == "warming" else "") + (f" · бот №{FUNNEL_BASE + a['id']}" if a["status"] == "working" else "") + "\n"
+            f"📊 {STATUS_RU.get(a['status'], a['status'])}" + (f" · день {d}" if d and a["status"] == "warming" else "") + (f" · бот №{bot_no(a)}" if a["status"] == "working" else "") + "\n"
             f"🌐 прокси: {esc(px)} · спамблок: {sp}")
 
 async def event(aid, text, level="info", key=None, ttl=0, card=True, cfgkey=None, silent=False):
@@ -309,6 +331,7 @@ def pub(r):
     d = dict(r)
     for k in ("session_enc", "api_hash", "device"): d.pop(k, None)
     d["day"] = day_index(r)
+    d["number"] = bot_no(r)
     d["plan_days"] = ((r["ai_plan"] if "ai_plan" in r.keys() else None) or {}).get("days")   # индивидуальная длительность (ИИ-настройка)
     ws = r["wstate"] or {}
     d["wstate"] = {k: ws[k] for k in ("wait_until", "profile_done", "comment_date", "fa_off", "fails") if k in ws}   # без списков прочитанных постов
@@ -346,9 +369,9 @@ async def session_of(acc):
             await c.disconnect()
 
 async def funnel_accounts():
-    """Для основного бота: аккаунты, перенесённые в воронку (сессия уже расшифрована)."""
+    """Для основного бота: аккаунты, перенесённые в воронку (сессия уже расшифрована). Аккаунты из переменных (source=env) сюда не входят — они уже запущены ботом."""
     if pool is None or fernet is None: return []
-    rows = await pool.fetch("select * from center_accounts where status='working' and farm_enabled order by id")
+    rows = await pool.fetch("select * from center_accounts where status='working' and farm_enabled and coalesce(source,'center')<>'env' order by id")
     out = []
     for r in rows:
         try: sess = dec(r)
@@ -362,12 +385,13 @@ async def funnel_accounts():
 
 async def funnel_meta():
     """Даты для админки: когда аккаунт перенесён в воронку и до какого числа в боте идёт его обычный прогрев.
-    Ключ — id в центре (в боте номер = FUNNEL_BASE + id)."""
+    Ключ — НОМЕР АККАУНТА В БОТЕ (для аккаунтов из переменных — N, для перенесённых из центра — 100 + id)."""
     if pool is None: return {}
-    rows = await pool.fetch("select id, moved_at, funnel_warmup_until, registered_at, first_name, username from center_accounts "
-                            "where moved_at is not null and farm_enabled")
-    return {r["id"]: {"moved_at": r["moved_at"], "funnel_warmup_until": r["funnel_warmup_until"],
-                      "registered_at": r["registered_at"]} for r in rows}
+    rows = await pool.fetch("""select id, bot_number, source, moved_at, funnel_warmup_until, registered_at, created_at, added_manual, worked_days_before
+        from center_accounts where status='working' and farm_enabled""")
+    return {bot_no(r): {"center_id": r["id"], "source": r["source"] or "center", "moved_at": r["moved_at"], "funnel_warmup_until": r["funnel_warmup_until"],
+                        "registered_at": r["registered_at"], "created_at": r["created_at"], "added_manual": r["added_manual"],
+                        "worked_days_before": r["worked_days_before"] or 0} for r in rows}
 
 
 async def funnel_activity_info():
@@ -384,16 +408,23 @@ async def funnel_activity_info():
         where account_id = any($1) and kind='session' and status='pending' and run_at > now() group by account_id""", ids)}
     com = {r["account_id"]: r["n"] for r in await pool.fetch("select account_id, count(*) as n from center_logs where kind='comment' and account_id = any($1) group by account_id", ids)}
     last = {r["account_id"]: r for r in await pool.fetch("select distinct on (account_id) account_id, ts, text from center_logs where kind='comment' and account_id = any($1) order by account_id, ts desc", ids)}
+    acts = {r["account_id"]: r for r in await pool.fetch("""select account_id,
+        count(*) filter (where kind='read' and ts >= $2) as reads_today, count(*) filter (where kind='react' and ts >= $2) as reacts_today,
+        count(*) filter (where kind='comment' and ts >= $2) as comments_today, max(ts) as last_ts
+        from center_activity where account_id = any($1) group by account_id""", ids, d0)}
     out = {}
     for r in rows:
-        fa = plan_for(r, plan)["funnel_activity"]; ws = r["wstate"] or {}; t = today.get(r["id"])
+        fa = plan_for(r, plan)["funnel_activity"]; ws = r["wstate"] or {}; t = today.get(r["id"]); ac_ = acts.get(r["id"])
         wait = 0
-        if r["moved_at"]: wait = max(0, fa["start_after_days"] - (now.date() - r["moved_at"].astimezone(KYIV).date()).days)
-        out[r["id"]] = {"enabled": bool(fa["enabled"]), "paused": bool(ws.get("fa_off")), "starts_in_days": wait, "channels": len(r["channels"] or []),
+        if r["moved_at"] and (r["source"] or "center") != "env": wait = max(0, fa["start_after_days"] - (now.date() - r["moved_at"].astimezone(KYIV).date()).days)
+        out[bot_no(r)] = {"center_id": r["id"], "enabled": bool(fa["enabled"]), "paused": bool(ws.get("fa_off")), "starts_in_days": wait, "channels": len(r["channels"] or []),
                         "today_done": int(t["done"]) if t else 0, "today_pending": int(t["pending"]) if t else 0,
                         "next_run": nxt[r["id"]].isoformat() if nxt.get(r["id"]) else None, "comments_total": int(com.get(r["id"], 0)),
                         "last_comment_at": last[r["id"]]["ts"].isoformat() if last.get(r["id"]) else None,
-                        "last_comment": (last[r["id"]]["text"] or "")[:140] if last.get(r["id"]) else None}
+                        "last_comment": (last[r["id"]]["text"] or "")[:140] if last.get(r["id"]) else None,
+                        "reads_today": int(ac_["reads_today"]) if ac_ else 0, "reacts_today": int(ac_["reacts_today"]) if ac_ else 0,
+                        "comments_today": int(ac_["comments_today"]) if ac_ else 0, "last_activity_at": ac_["last_ts"].isoformat() if ac_ and ac_["last_ts"] else None,
+                        "spam_status": r["spam_status"], "appeal_state": (r["appeal"] or {}).get("state"), "source": r["source"] or "center"}
     return out
 
 
@@ -401,15 +432,20 @@ async def funnel_activity_info():
 async def check_spam(c):
     async with c.conversation("SpamBot", timeout=30) as conv:
         await conv.send_message("/start"); r = await conv.get_response()
-    return ("free" if any(k in r.raw_text.lower() for k in FLOOD_WORDS) else "limited"), r.raw_text[:400]
+    return spam_state(r.raw_text), r.raw_text[:400]
+
+async def store_spam(aid, st, txt):
+    """Записать результат проверки. Нераспознанный ответ бота не затирает известный статус (раньше он превращался в «спамблок»)."""
+    await pool.execute("""update center_accounts set spam_status=case when $2='unknown' then spam_status else $2 end,
+        spam_text=$3, spam_checked_at=now() where id=$1""", aid, st, txt)
 
 async def ensure_spam(c, acc):
     last = acc["spam_checked_at"]
     if acc["spam_status"] in ("free", "limited") and last and datetime.now(timezone.utc) - last < timedelta(hours=12):
         return acc["spam_status"]
     st, txt = await check_spam(c)
-    await pool.execute("update center_accounts set spam_status=$2, spam_text=$3, spam_checked_at=now() where id=$1", acc["id"], st, txt)
-    return st
+    await store_spam(acc["id"], st, txt)
+    return st if st != "unknown" else acc["spam_status"]
 
 async def collect_info(aid, c, spam=False):
     me = await c.get_me(); av = None
@@ -422,7 +458,8 @@ async def collect_info(aid, c, spam=False):
              phone=me.phone, avatar=av, has_2fa=bool(pw.has_password))
     if spam:
         st, txt = await check_spam(c)
-        q.update(spam_status=st, spam_text=txt, spam_checked_at=datetime.now(timezone.utc))
+        q.update(spam_text=txt, spam_checked_at=datetime.now(timezone.utc))
+        if st != "unknown": q["spam_status"] = st
     sets = ",".join(f"{k}=${i+2}" for i, k in enumerate(q))
     await pool.execute(f"update center_accounts set {sets}, last_seen_ok=now(), last_error=null where id=$1", aid, *q.values())
 
@@ -466,6 +503,45 @@ async def save_new(c, proxy, lang, label=None, extra=None):
     await event(aid, "Аккаунт <b>добавлен</b> в центр.", "ok")
     return aid
 
+
+async def adopt_bot_account(bot_acc):
+    """Аккаунт, запущенный ботом из переменной TELEGRAM_SESSION_N (или созданный раньше воронки), заводится в центре как
+    «в воронке, source=env». Благодаря этому у него появляются ВСЕ функции центра: журнал активности (чтение, реакции, комментарии),
+    проверка и снятие спамблока (ИИ-автопилот), ИИ-настройка. Свою сессию центр не открывает — берёт клиента бота.
+    Вызывается из main.run_account после успешного старта. Повторный вызов (рестарт) безопасен."""
+    if not ready() or bot_acc is None or getattr(bot_acc, "me", None) is None or getattr(bot_acc, "center_id", None): return None
+    me = bot_acc.me; c = bot_acc.client
+    try:
+        sess = fernet.encrypt(StringSession.save(c.session).encode()).decode()
+        ir = getattr(c, "_init_request", None)
+        dev = {"device_model": ir.device_model, "system_version": ir.system_version, "app_version": ir.app_version} if ir else {}
+        lang = (getattr(ir, "lang_code", None) or "ru") if ir else "ru"
+        row = await pool.fetchrow("""
+            insert into center_accounts(label,phone,tg_id,username,first_name,last_name,session_enc,lang,country,api_id,api_hash,device,
+                                        status,farm_enabled,warmup_enabled,source,bot_number)
+            values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'working',true,false,'env',$13)
+            on conflict (tg_id) do update set session_enc=excluded.session_enc, source='env', bot_number=excluded.bot_number,
+                username=excluded.username, first_name=excluded.first_name, last_name=excluded.last_name,
+                phone=coalesce(excluded.phone, center_accounts.phone), warmup_enabled=false, last_error=null,
+                status=case when center_accounts.source='env' then center_accounts.status else 'working' end,
+                farm_enabled=case when center_accounts.source='env' then center_accounts.farm_enabled else true end
+            returning id, (xmax = 0) as inserted""",
+            bot_acc.label, getattr(me, "phone", None), me.id, getattr(me, "username", None), getattr(me, "first_name", None), getattr(me, "last_name", None),
+            sess, lang, guess_country(getattr(me, "phone", None) or ""), c.api_id, c.api_hash, dev, bot_acc.number)
+    except Exception as e:
+        logger.warning("adopt #%s: %r", getattr(bot_acc, "label", "?"), e); return None
+    cid = row["id"]; bot_acc.center_id = cid; bot_acc.env_owned = True
+    if row["inserted"]:
+        await log(cid, "info", f"аккаунт из переменной сессии подключён к центру (бот «{bot_acc.label}»)")
+        await activity.rec(pool, cid, "session", text=f"Аккаунт «{bot_acc.label}» подключён к центру: доступны активность, спамблок и ИИ")
+        await event(cid, f"Аккаунт <b>«{esc(bot_acc.label)}»</b> (из переменной сессии) подключён к центру: журнал активности, проверка и снятие спамблока (ИИ) теперь работают и для него.", "ok")
+    async def _fill():                                           # данные профиля — позже и мягко, чтобы не нагружать запуск
+        await asyncio.sleep(random.uniform(40, 120))
+        try: await collect_info(cid, c)
+        except Exception as e: logger.debug("adopt fill #%s: %r", cid, e)
+    asyncio.create_task(_fill())
+    _kick_funnel()
+    return cid
 
 # ───────────── Gemini ─────────────
 def clean_comment(t):
@@ -586,11 +662,15 @@ async def plan_funnel_day(acc, plan):
     иногда выходной, комментарий не каждый день. Идёт через клиент бота (вторая сессия не открывается)."""
     fa = plan["funnel_activity"]; ws = dict(acc["wstate"] or {}); now = kyiv_now(); today = now.date()
     if not fa["enabled"] or ws.get("fa_off") or ws.get("fa_plan_date") == str(today): return
-    if acc["moved_at"] and (today - acc["moved_at"].astimezone(KYIV).date()).days < fa["start_after_days"]: return
+    if acc["moved_at"] and (acc["source"] or "center") != "env" and (today - acc["moved_at"].astimezone(KYIV).date()).days < fa["start_after_days"]: return
     if not CLIENT_PROVIDER or CLIENT_PROVIDER(acc) is None: return          # в боте ещё не поднят
     if not acc["channels"]:
         await auto_channels(acc["id"], quiet=True); acc = await get_acc(acc["id"])
-        if not acc["channels"]: return
+        if not acc["channels"]:
+            ws["fa_plan_date"] = str(today); await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
+            await log(acc["id"], "warn", "фоновая активность не запущена: у аккаунта нет каналов, а в общем пуле меньше 5 (Настройки плана → пул каналов)")
+            await activity.rec(pool, acc["id"], "error", text="Фоновая активность не запущена: нет каналов (добавьте каналы аккаунту или не менее 5 в общий пул)", ok=False)
+            return
     ws["fa_plan_date"] = str(today); clocks = dict(ws.get("fa_clock") or {}); tasks = []
     if random.random() >= fa["off_day_chance"]:
         earliest = now + timedelta(minutes=random.randint(5, 25))
@@ -626,11 +706,15 @@ async def do_session(c, acc, ws, plan, p):
     for ch, cnt in zip(picked, counts):
         try: ent = await c.get_entity(ch)
         except errors.FloodWaitError: raise
-        except Exception as e: await log(acc["id"], "error", f"{ch}: {e!r}"); continue
+        except Exception as e:
+            await log(acc["id"], "error", f"{ch}: {e!r}")
+            await activity.rec(pool, acc["id"], "error", channel=ch, text=f"канал недоступен: {type(e).__name__}", ok=False); continue
         if ch not in ws.setdefault("joined", []):            # вступаем лениво, по одному каналу за раз
-            try: await c(functions.channels.JoinChannelRequest(ent))
+            try:
+                await c(functions.channels.JoinChannelRequest(ent))
+                await activity.rec(pool, acc["id"], "join", channel=ch, text=getattr(ent, "title", None))
             except errors.FloodWaitError: raise
-            except Exception: pass
+            except Exception as e: await activity.rec(pool, acc["id"], "error", channel=ch, text=f"не удалось вступить: {type(e).__name__}", ok=False)
             ws["joined"].append(ch); await asyncio.sleep(random.uniform(3, 9))
         old = set(seen.get(ch, []))
         cand = [m for m in await c.get_messages(ent, limit=40) if not m.action and m.id not in old]
@@ -638,22 +722,28 @@ async def do_session(c, acc, ws, plan, p):
         for m in sorted(take, key=lambda m: -m.id):
             await c(functions.messages.GetMessagesViewsRequest(peer=ent, id=[m.id], increment=True))
             read_ids.append(m.id); read_log.append((ent, ch, m))
+            await activity.rec(pool, acc["id"], "read", channel=ch, post_id=m.id, post_text=m.raw_text or "(пост без текста: медиа)",
+                               meta={"views": getattr(m, "views", None), "post_date": m.date.isoformat() if m.date else None, "funnel": bool(p.get("funnel"))})
             await asyncio.sleep(random.uniform(2, 6) + min(len(m.raw_text or ""), 700) / random.uniform(60, 110))
         if read_ids:
             await c.send_read_acknowledge(ent, max_id=max(read_ids))
             seen[ch] = (list(old) + read_ids)[-300:]
-    if not read_log: return "нет новых постов"
+    if not read_log:
+        await activity.rec(pool, acc["id"], "session", text="Сессия: новых постов в каналах нет", ok=True)
+        return "нет новых постов"
     reacted = []
     if n_react:
         pool_ = read_log[:]; random.shuffle(pool_)
         for ent, ch, m in pool_:
             if len(reacted) >= n_react: break
+            emo = random.choice(plan["reactions"])
             try:
-                await c(functions.messages.SendReactionRequest(peer=ent, msg_id=m.id,
-                        reaction=[types.ReactionEmoji(emoticon=random.choice(plan["reactions"]))]))
+                await c(functions.messages.SendReactionRequest(peer=ent, msg_id=m.id, reaction=[types.ReactionEmoji(emoticon=emo)]))
                 reacted.append((ent, ch, m)); await asyncio.sleep(random.uniform(3, 10))
+                await activity.rec(pool, acc["id"], "react", channel=ch, post_id=m.id, post_text=m.raw_text or "(пост без текста: медиа)", emoji=emo)
             except errors.FloodWaitError: raise
-            except Exception: continue
+            except Exception as e:
+                await activity.rec(pool, acc["id"], "error", channel=ch, post_id=m.id, emoji=emo, text=f"реакция не поставлена: {type(e).__name__}", ok=False); continue
     today = str(kyiv_now().date()); note = ""
     want = dc["comment"] and ws.get("comment_date") != today and (p.get("comment") or ws.get("comment_retry") == today)
     if want and reacted:
@@ -664,9 +754,13 @@ async def do_session(c, acc, ws, plan, p):
 
 async def try_comment(c, acc, ws, reacted, today):
     if await ensure_spam(c, acc) == "limited":
-        ws["comment_retry"] = None; return "комментарий пропущен: спамблок"
+        ws["comment_retry"] = None
+        await activity.rec(pool, acc["id"], "session", text="Комментарий пропущен: на аккаунте спамблок", ok=False)
+        return "комментарий пропущен: спамблок"
     g = await gem_cfg()
-    if not (g["enabled"] and GEMINI_KEY): return "комментарий пропущен: Gemini выключен"
+    if not (g["enabled"] and GEMINI_KEY):
+        await activity.rec(pool, acc["id"], "session", text="Комментарий пропущен: Gemini выключен или нет ключа", ok=False)
+        return "комментарий пропущен: Gemini выключен"
     hist = ws.setdefault("commented", {}); cutoff = str(kyiv_now().date() - timedelta(days=3))
     for k in [k for k, v in hist.items() if v < cutoff]: hist.pop(k)
     # свежие посты, каналы без недавних комментариев — вперёд
@@ -677,12 +771,16 @@ async def try_comment(c, acc, ws, reacted, today):
         if m.date and now_utc - m.date > timedelta(hours=72): continue       # под старыми постами не пишем
         try:
             text = await gemini_comment(m.raw_text, g)
-            if text == "SKIP": continue
+            if text == "SKIP":
+                await activity.rec(pool, acc["id"], "session", channel=ch, post_id=m.id, post_text=m.raw_text, text="ИИ не стал комментировать этот пост (реклама, политика или нечего сказать)")
+                continue
             try:
                 r = await c(functions.messages.GetDiscussionMessageRequest(peer=ent, msg_id=m.id))
                 disc = next((x for x in r.chats if getattr(x, "megagroup", False)), None)
                 if disc and disc.id not in ws.setdefault("joined_disc", []):
-                    try: await c(functions.channels.JoinChannelRequest(disc))
+                    try:
+                        await c(functions.channels.JoinChannelRequest(disc))
+                        await activity.rec(pool, acc["id"], "join", channel=ch, text="чат обсуждений канала")
                     except errors.FloodWaitError: raise
                     except Exception: pass
                     ws["joined_disc"].append(disc.id); await asyncio.sleep(random.uniform(4, 10))
@@ -690,9 +788,11 @@ async def try_comment(c, acc, ws, reacted, today):
             except Exception: pass
             await asyncio.sleep(random.uniform(15, 60))                      # «читаем» пост и ветку
             async with c.action(ent, "typing"): await asyncio.sleep(min(9, 1.5 + len(text) * random.uniform(0.08, 0.16)))
-            await c.send_message(ent, text, comment_to=m.id)
+            sent = await c.send_message(ent, text, comment_to=m.id)
             ws["comment_date"] = today; ws["comment_retry"] = None; hist[ch] = today
             await log(acc["id"], "comment", f"{ch}: {text}")
+            await activity.rec(pool, acc["id"], "comment", channel=ch, post_id=m.id, post_text=m.raw_text, text=text,
+                               comment_id=getattr(sent, "id", None))
             await event(acc["id"], f"Оставлен комментарий в {esc(ch)}:\n«{esc(text)}»", "comment", cfgkey="comments", card=False)
             return "комментарий оставлен"
         except errors.FloodWaitError: raise
@@ -717,6 +817,7 @@ async def do_profile(c, acc, ws, kind):
         await c(functions.photos.UploadProfilePhotoRequest(file=up))
     ws.setdefault("profile_done", []).append(f)
     await collect_info(acc["id"], c)
+    await activity.rec(pool, acc["id"], "profile", text=f"Профиль: {({'name': 'имя', 'username': 'юзернейм', 'avatar': 'аватарка', 'bio': 'описание'}).get(f, f)} установлено")
     return f"профиль: {f} установлен"
 
 TK_RU = {"session": "сессия", "p_name": "профиль: имя", "p_username": "профиль: юзернейм", "p_avatar": "профиль: аватарка", "p_bio": "профиль: описание"}
@@ -757,6 +858,9 @@ async def run_task(t, plan):
     await pool.execute("update center_accounts set wstate=$2 where id=$1", acc["id"], ws)
     await pool.execute("update center_tasks set status=$2, result=$3, done_at=now() where id=$1", t["id"], status, res)
     await log(acc["id"], "task" if status == "done" else "error", f"{t['kind']}: {res}")
+    if t["kind"] == "session":
+        await activity.rec(pool, acc["id"], "session", ok=(status == "done"), text=("Сессия завершена: " if status == "done" else "Сессия не удалась: ") + res,
+                           meta={"funnel": funnel, "zone": pl.get("zone"), "status": status})
     # --- уведомления ---
     tag = f"{TK_RU.get(t['kind'], t['kind'])}" + (f" ({ZN_RU.get(pl.get('zone'), pl.get('zone'))})" if pl.get("zone") else "") + (" · воронка" if funnel else "")
     if status == "done": await event(acc["id"], f"<b>{esc(tag)}</b>\n{esc(res)}", "ok", cfgkey="task_results", card=False)
@@ -817,25 +921,25 @@ APPEAL_CASES = {
     "short": "Короткий нейтральный",
     "followup": "Повторное обращение (через несколько дней)",
 }
-# Тексты намеренно утверждают только то, что обычно правда для прогреваемого аккаунта (нет рассылок и рекламы),
+# Тексты намеренно утверждают только то, что обычно правда для прогреваемого аккаунта (нет рассылок),
 # и не выдумывают подробностей. Проверьте, что они соответствуют реальности вашего аккаунта, и правьте в окне мастера.
 APPEAL_TEXTS = {
     "generic": {
-        "en": "Hello! My account has been limited by the anti-spam system, and I believe this is a mistake. I have not sent bulk, repeated or unsolicited messages, and I have not advertised anything. Please review the restriction and lift it. Thank you for your time!",
-        "ru": "Здравствуйте! Мой аккаунт ограничен антиспам-системой, но я считаю, что это ошибка. Я не отправлял(а) массовых, повторяющихся или нежелательных сообщений и ничего не рекламировал(а). Пожалуйста, проверьте ограничение и снимите его. Спасибо за внимание!",
-        "uk": "Вітаю! Мій акаунт обмежено антиспам-системою, але я вважаю, що це помилка. Я не надсилав(ла) масових, повторюваних чи небажаних повідомлень і нічого не рекламував(ла). Будь ласка, перевірте обмеження та зніміть його. Дякую за увагу!"},
+        "en": "Hello! My account has been limited by the anti-spam system, and I believe this is a mistake. I have not sent bulk, repeated or unsolicited messages. Please review the restriction and lift it. Thank you for your time!",
+        "ru": "Здравствуйте! Мой аккаунт ограничен антиспам-системой, но я считаю, что это ошибка. Я не отправлял(а) массовых, повторяющихся или нежелательных сообщений. Пожалуйста, проверьте ограничение и снимите его. Спасибо за внимание!",
+        "uk": "Вітаю! Мій акаунт обмежено антиспам-системою, але я вважаю, що це помилка. Я не надсилав(ла) масових, повторюваних чи небажаних повідомлень. Будь ласка, перевірте обмеження та зніміть його. Дякую за увагу!"},
     "new_account": {
-        "en": "Hello! I started using this account only recently, and the restriction appeared almost immediately, before I had written to any people I do not know. I believe my phone number or the new login was flagged automatically by mistake. I have not sent bulk or unsolicited messages and have not advertised anything. I would be grateful if you could review the account and remove the limit. Thank you!",
-        "ru": "Здравствуйте! Я начал(а) пользоваться этим аккаунтом совсем недавно, и ограничение появилось почти сразу, ещё до того, как я писал(а) незнакомым людям. Думаю, мой номер телефона или новый вход были отмечены автоматически по ошибке. Я не отправлял(а) массовых или нежелательных сообщений и ничего не рекламировал(а). Буду благодарен(на), если вы проверите аккаунт и снимете ограничение. Спасибо!",
-        "uk": "Вітаю! Я почав(ла) користуватися цим акаунтом зовсім нещодавно, і обмеження з'явилося майже одразу, ще до того, як я писав(ла) незнайомим людям. Вважаю, що мій номер телефону або новий вхід було позначено автоматично помилково. Я не надсилав(ла) масових чи небажаних повідомлень і нічого не рекламував(ла). Буду вдячний(на), якщо ви перевірите акаунт і зніміть обмеження. Дякую!"},
+        "en": "Hello! I started using this account only recently, and the restriction appeared almost immediately, before I had written to any people I do not know. I believe my phone number or the new login was flagged automatically by mistake. I have not sent bulk or unsolicited messages. I would be grateful if you could review the account and remove the limit. Thank you!",
+        "ru": "Здравствуйте! Я начал(а) пользоваться этим аккаунтом совсем недавно, и ограничение появилось почти сразу, ещё до того, как я писал(а) незнакомым людям. Думаю, мой номер телефона или новый вход были отмечены автоматически по ошибке. Я не отправлял(а) массовых или нежелательных сообщений. Буду благодарен(на), если вы проверите аккаунт и снимете ограничение. Спасибо!",
+        "uk": "Вітаю! Я почав(ла) користуватися цим акаунтом зовсім нещодавно, і обмеження з'явилося майже одразу, ще до того, як я писав(ла) незнайомим людям. Вважаю, що мій номер телефону або новий вхід було позначено автоматично помилково. Я не надсилав(ла) масових чи небажаних повідомлень. Буду вдячний(на), якщо ви перевірите акаунт і зніміть обмеження. Дякую!"},
     "joined_channels": {
-        "en": "Hello! Shortly after I joined several public channels to follow topics I am interested in, my account was limited. I believe joining channels triggered the anti-spam filter automatically. I have not sent bulk or unsolicited messages and have not advertised anything. Please review the restriction and remove it. Thank you!",
-        "ru": "Здравствуйте! Вскоре после того, как я подписался(лась) на несколько публичных каналов по интересующим меня темам, мой аккаунт был ограничен. Думаю, фильтр сработал автоматически из-за вступлений в каналы. Я не отправлял(а) массовых или нежелательных сообщений и ничего не рекламировал(а). Пожалуйста, проверьте ограничение и снимите его. Спасибо!",
-        "uk": "Вітаю! Невдовзі після того, як я підписався(лась) на кілька публічних каналів за цікавими мені темами, мій акаунт було обмежено. Вважаю, що фільтр спрацював автоматично через вступ до каналів. Я не надсилав(ла) масових чи небажаних повідомлень і нічого не рекламував(ла). Будь ласка, перевірте обмеження та зніміть його. Дякую!"},
+        "en": "Hello! Shortly after I joined several public channels to follow topics I am interested in, my account was limited. I believe joining channels triggered the anti-spam filter automatically. I have not sent bulk or unsolicited messages. Please review the restriction and remove it. Thank you!",
+        "ru": "Здравствуйте! Вскоре после того, как я подписался(лась) на несколько публичных каналов по интересующим меня темам, мой аккаунт был ограничен. Думаю, фильтр сработал автоматически из-за вступлений в каналы. Я не отправлял(а) массовых или нежелательных сообщений. Пожалуйста, проверьте ограничение и снимите его. Спасибо!",
+        "uk": "Вітаю! Невдовзі після того, як я підписався(лась) на кілька публічних каналів за цікавими мені темами, мій акаунт було обмежено. Вважаю, що фільтр спрацював автоматично через вступ до каналів. Я не надсилав(ла) масових чи небажаних повідомлень. Будь ласка, перевірте обмеження та зніміть його. Дякую!"},
     "no_contacts": {
-        "en": "Hello! My account cannot write to people who are not in my contacts. I have not sent bulk, repeated or unsolicited messages to strangers and have not advertised anything, so I believe the limit was applied by mistake. Please review it and lift the restriction. Thank you!",
-        "ru": "Здравствуйте! Мой аккаунт не может писать людям, которых нет в моих контактах. Я не отправлял(а) незнакомым людям массовых, повторяющихся или нежелательных сообщений и ничего не рекламировал(а), поэтому считаю, что ограничение выдано по ошибке. Пожалуйста, проверьте его и снимите. Спасибо!",
-        "uk": "Вітаю! Мій акаунт не може писати людям, яких немає в моїх контактах. Я не надсилав(ла) незнайомим людям масових, повторюваних чи небажаних повідомлень і нічого не рекламував(ла), тому вважаю, що обмеження видано помилково. Будь ласка, перевірте його та зніміть. Дякую!"},
+        "en": "Hello! My account cannot write to people who are not in my contacts. I have not sent bulk, repeated or unsolicited messages to strangers, so I believe the limit was applied by mistake. Please review it and lift the restriction. Thank you!",
+        "ru": "Здравствуйте! Мой аккаунт не может писать людям, которых нет в моих контактах. Я не отправлял(а) незнакомым людям массовых, повторяющихся или нежелательных сообщений, поэтому считаю, что ограничение выдано по ошибке. Пожалуйста, проверьте его и снимите. Спасибо!",
+        "uk": "Вітаю! Мій акаунт не може писати людям, яких немає в моїх контактах. Я не надсилав(ла) незнайомим людям масових, повторюваних чи небажаних повідомлень, тому вважаю, що обмеження видано помилково. Будь ласка, перевірте його та зніміть. Дякую!"},
     "temporary": {
         "en": "Hello! My account shows a temporary limit. I understand the anti-spam rules and have not sent bulk or unsolicited messages. I would appreciate it if you could review my case and, if possible, lift the limit earlier. Thank you for your help!",
         "ru": "Здравствуйте! На моём аккаунте указано временное ограничение. Я знаю правила антиспама и не отправлял(а) массовых или нежелательных сообщений. Буду признателен(на), если вы рассмотрите мой случай и, по возможности, снимете ограничение раньше срока. Спасибо за помощь!",
@@ -851,7 +955,7 @@ APPEAL_TEXTS = {
 }
 K_PREMIUM = ("premium", "премиум", "преміум")
 K_MISTAKE = ("ошибк", "mistake", "помилк", "release me", "освобод", "звільн", "complaint", "жалоб", "скарг", "appeal", "апел")
-K_CAPTCHA = ("робот", "robot", "captcha", "капч", "not a bot", "verify", "verification", "верифик", "human", "человек", "людин")
+K_CAPTCHA = ("робот", "robot", "captcha", "капч", "not a bot", "я не бот", "я не бот", "are you human", "вы человек", "ти людина")
 K_DONE = ("has been submitted", "was submitted", "has been sent", "жалоба отправлена", "жалоба передана", "передана модератор", "отправлена на рассмотрение",
           "надіслан", "передано модератор", "will review", "рассмотрят", "розглянуть", "thank you for", "спасибо за", "дякуємо")
 K_ASK = ("describe", "опишите", "опиши", "опишіть", "explain", "tell us", "расскажите", "розкажіть", "write ", "напишите", "напишіть",
@@ -916,16 +1020,49 @@ def _auto_case(acc, bot_text):
     t = (bot_text or "").lower()
     if re.search(r"until|temporar|временн|тимчасов|до \d{1,2}[./ ]", t): return "temporary"
     if "contact" in t or "контакт" in t: return "no_contacts"
-    fresh = acc["created_at"] and datetime.now(timezone.utc) - acc["created_at"] < timedelta(days=21)
-    if (acc["phone"] or "").startswith("86") or fresh: return "new_account"
-    if (acc["wstate"] or {}).get("joined"): return "joined_channels"
-    return "generic"
+    return "generic"          # «новый аккаунт» / «после вступления в каналы» автоматически не выбираем: это истории, которые могут не совпасть с реальностью
 
 def _auto_lang(acc): return "en"        # модераторы читают английский надёжнее; в окне мастера язык можно сменить
 
 async def _save_appeal(aid, **kw):
     kw["updated_at"] = time.time()
     await pool.execute("update center_accounts set appeal = coalesce(appeal,'{}'::jsonb) || $2::jsonb where id=$1", aid, kw)
+
+async def spam_changed(acc, st, txt):
+    """Итог проверки @SpamBot: статус изменился → лог, журнал активности, уведомление."""
+    old, aid = acc["spam_status"], acc["id"]
+    if st == "unknown" or old == st: return
+    await log(aid, "info", f"спамблок {old} → {st}")
+    await activity.rec(pool, aid, "spam", text="Проверка @SpamBot: " + ("СПАМБЛОК есть" if st == "limited" else "спамблока нет"), ok=(st == "free"), meta={"bot": (txt or "")[:300]})
+    if st == "limited":
+        await event(aid, f"<b>Получен СПАМБЛОК</b>\n{esc((txt or '')[:300])}\nКомментарии для аккаунта отключены; ИИ-автопилот попробует снять его сам.", "warn")
+    elif old == "limited":
+        await event(aid, "<b>Спамблок снят</b> — аккаунт снова чист.", "done"); await _save_appeal(aid, state="free")
+
+async def spamfix_auto(c, aid):
+    try: await spamfix.maybe_auto(c, await get_acc(aid))
+    except asyncio.CancelledError: raise
+    except Exception as e:
+        logger.warning("[spamfix] #%s: %r", aid, e); await log(aid, "error", f"ИИ-автопилот: {e!r}")
+
+async def funnel_spam_check(acc, c):
+    """Аккаунты в боте тоже проверяем на спамблок (раньше монитор их пропускал) — через уже открытую сессию бота."""
+    aid = acc["id"]
+    if (acc["wstate"] or {}).get("wait_until", 0) > time.time(): return          # FloodWait — не трогаем
+    ap = acc["appeal"] or {}
+    waiting = bool(ap.get("submitted_at")) and time.time() - ap["submitted_at"] < 5 * 86400 and acc["spam_status"] == "limited"
+    every = timedelta(hours=12) if waiting else timedelta(days=(await notify_cfg())["spam_check_days"])
+    last = acc["spam_checked_at"]
+    try:
+        if not last or datetime.now(timezone.utc) - last > every:
+            st, txt = await asyncio.wait_for(check_spam(c), 60)
+            await store_spam(aid, st, txt); await spam_changed(acc, st, txt)
+            logger.info("[monitor] #%s (воронка) спамблок: %s", aid, st)
+        if (await pool.fetchval("select spam_status from center_accounts where id=$1", aid)) == "limited":
+            await spamfix_auto(c, aid)
+    except asyncio.CancelledError: raise
+    except errors.FloodWaitError as e: logger.warning("[monitor] #%s FloodWait %ss при проверке спамблока", aid, e.seconds)
+    except Exception as e: logger.warning("[monitor] #%s (воронка) проверка спамблока: %r", aid, e)
 
 async def appeal_run(c, acc, body):
     aid, cmd, actions = acc["id"], (body.get("cmd") or "auto"), []
@@ -992,6 +1129,8 @@ async def h_appeal(aid: int, req: Request):
     acc = await get_acc(aid)
     if acc["status"] in ("dead", "banned"): raise HTTPException(400, "аккаунт мёртв — снимать спамблок бессмысленно")
     async with session_of(acc) as c:
+        if (body.get("cmd") or "") in ("ai", "ai_resume"):
+            return J(await spamfix.run(c, acc, body, trigger="manual"))       # ИИ сам выбирает кнопки и пишет текст
         return J(await appeal_run(c, acc, body))
 
 async def h_appeal_texts():
@@ -1046,6 +1185,7 @@ async def monitor_funnel(acc, m):
         await pool.execute("update center_accounts set last_seen_ok=now(), proxy_ms=$2, last_error=null where id=$1", aid, ms)
         logger.info("[monitor] #%s (воронка) жив, %d мс", aid, ms)
         await _recovered(acc, m, "Соединение аккаунта в боте")
+        await funnel_spam_check(acc, c)
     except asyncio.CancelledError: raise
     except DEAD_ERRORS as e:
         await log(aid, "error", f"монитор (воронка): {e!r}")
@@ -1086,12 +1226,11 @@ async def monitor_one(acc):
             every = timedelta(hours=12) if waiting else timedelta(days=(await notify_cfg())["spam_check_days"])   # раз в 3 дня; после жалобы — каждые 12 ч
             if not last or datetime.now(timezone.utc) - last > every:                         # «не проверяли» = при старте / после запуска прогрева
                 st, txt = await asyncio.wait_for(check_spam(c), 60)
-                await pool.execute("update center_accounts set spam_status=$2, spam_text=$3, spam_checked_at=now() where id=$1", aid, st, txt)
+                await store_spam(aid, st, txt)
                 logger.info("[monitor] #%s спамблок: %s", aid, st)
-                if acc["spam_status"] in ("free", "limited") and acc["spam_status"] != st:
-                    await log(aid, "info", f"монитор: спамблок {acc['spam_status']} → {st}")
-                    if st == "limited": await event(aid, f"<b>Получен СПАМБЛОК</b>\n{esc(txt[:300])}\nКомментарии для аккаунта отключены.", "warn")
-                    else: await event(aid, "<b>Спамблок снят</b> — аккаунт снова чист.", "done"); await _save_appeal(aid, state="free")
+                await spam_changed(acc, st, txt)
+            if (await pool.fetchval("select spam_status from center_accounts where id=$1", aid)) == "limited":
+                await spamfix_auto(c, aid)
         except asyncio.CancelledError: raise
         except DEAD_ERRORS as e: await mark_dead(acc, repr(e))
         except errors.FloodWaitError as e:
@@ -1176,10 +1315,11 @@ async def start():
     global pool, _runner, _monitor
     if not DSN: logger.warning("Центр аккаунтов отключён: нет DATABASE_URL"); return False
     if fernet is None: logger.warning("Центр аккаунтов отключён: нет FERNET_KEY (или не установлен cryptography)"); return False
+    spamfix.bind(sys.modules[__name__])
     async def init(conn): await conn.set_type_codec("jsonb", encoder=json.dumps, decoder=json.loads, schema="pg_catalog")
     pool = await asyncpg.create_pool(DSN, min_size=1, max_size=3, statement_cache_size=0, init=init, command_timeout=60)
     async with pool.acquire() as conn:
-        for stmt in [s.strip() for s in DDL.split(";") if s.strip()]:
+        for stmt in [s.strip() for s in (DDL + activity.DDL).split(";") if s.strip()]:
             try: await conn.execute(stmt)
             except Exception as e: logger.error("center DDL: %s | %s", str(e)[:150], " ".join(stmt.split())[:90])
     _runner = asyncio.create_task(runner_loop())
@@ -1241,12 +1381,45 @@ async def h_list():
             and (t.run_at at time zone 'Europe/Kyiv')::date=(now() at time zone 'Europe/Kyiv')::date) as today_done,
         (select count(*) from center_tasks t where t.account_id=a.id and t.kind='session'
             and (t.run_at at time zone 'Europe/Kyiv')::date=(now() at time zone 'Europe/Kyiv')::date) as today_total,
-        (select count(*) from center_logs l where l.account_id=a.id and l.kind='comment') as comments_total
+        (select count(*) from center_logs l where l.account_id=a.id and l.kind='comment') as comments_total,
+        (select count(*) from center_activity x where x.account_id=a.id and x.kind='read' and x.ts >= date_trunc('day', now() at time zone 'Europe/Kyiv') at time zone 'Europe/Kyiv') as reads_today,
+        (select count(*) from center_activity x where x.account_id=a.id and x.kind='react' and x.ts >= date_trunc('day', now() at time zone 'Europe/Kyiv') at time zone 'Europe/Kyiv') as reacts_today,
+        (select count(*) from center_activity x where x.account_id=a.id and x.kind='comment' and x.ts >= date_trunc('day', now() at time zone 'Europe/Kyiv') at time zone 'Europe/Kyiv') as comments_today
         from center_accounts a order by a.id""")
     farm = {}
     try: farm = FUNNEL_STATUS() if FUNNEL_STATUS else {}
     except Exception: pass
     return J([{**pub(r), "farm": farm.get(r["id"])} for r in rows])
+
+async def activity_for(aid, kind="all", limit=100, days=14, before=0):
+    acc = await get_acc(aid)
+    items = [] if kind == "none" else await activity.feed(pool, aid, limit=limit, kind=kind, days=days, before_id=before or None)
+    nxt = await pool.fetchval("select min(run_at) from center_tasks where account_id=$1 and kind='session' and status='pending' and run_at>now()", aid)
+    ap = acc["appeal"] or {}
+    return {"account": {"id": aid, "number": bot_no(acc), "label": acc["label"], "source": acc["source"] or "center", "status": acc["status"]},
+            "summary": await activity.summary(pool, aid), "items": items, "next_session": nxt, "next_before": items[-1]["id"] if len(items) >= limit else None,
+            "spam": {"status": acc["spam_status"], "checked_at": acc["spam_checked_at"], "text": acc["spam_text"], "appeal": {k: ap.get(k) for k in ("state", "state_ru", "updated_at", "text_sent_at", "submitted_at", "ai_steps", "ai_model", "bot_text", "last_text", "texts_sent")}},
+            "flood_until": (acc["wstate"] or {}).get("wait_until")}
+
+async def center_id_by_number(number):
+    """Номер аккаунта в боте → id в центре (None, если не подключён)."""
+    if not ready(): return None
+    return await pool.fetchval("select id from center_accounts where bot_number=$1 or (bot_number is null and $1=$2+id) order by (bot_number is not null) desc limit 1", int(number), FUNNEL_BASE)
+
+async def h_activity(aid: int, kind: str = "all", limit: int = 100, days: int = 14, before: int = 0):
+    return J(await activity_for(aid, kind, limit, days, before))
+
+async def h_activity_all(limit: int = 80, kind: str = "all", days: int = 7):
+    kinds = [k for k in (kind or "").split(",") if k in activity.KINDS_RU] if kind and kind != "all" else None
+    args = [datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 60))), max(1, min(limit, 300))]
+    cond = "x.ts >= $1" + (" and x.kind = any($3)" if kinds else "")
+    if kinds: args.append(kinds)
+    rows = await pool.fetch(f"""select x.id,x.ts,x.kind,x.channel,x.post_id,x.post_url,x.post_text,x.emoji,x.text,x.ok,a.id as account_id,a.label,a.username
+        from center_activity x join center_accounts a on a.id=x.account_id where {cond} order by x.id desc limit $2""", *args)
+    out = []
+    for r in rows:
+        d = dict(r); d["title"] = activity.describe(d); d["kind_ru"] = activity.KINDS_RU.get(d["kind"], d["kind"]); out.append(d)
+    return J({"items": out})
 
 async def h_logs(aid: int):
     return J([dict(r) for r in await pool.fetch("select ts,kind,text from center_logs where account_id=$1 order by ts desc limit 150", aid)])
@@ -1270,6 +1443,8 @@ async def h_patch(aid: int, req: Request):
     if "country" in d: q["country"] = (d["country"] or "").strip().upper()[:12] or None
     if "proxy" in d: q["proxy"] = norm_proxy(d["proxy"])
     if "registered_at" in d: q["registered_at"] = parse_date(d["registered_at"])
+    if "added_manual" in d: q["added_manual"] = parse_date(d["added_manual"])
+    if "worked_days_before" in d: q["worked_days_before"] = _clamp(d["worked_days_before"], 0, 3650, 0)
     if "channels" in d: q["channels"] = norm_channels(d["channels"])
     if "profile_plan" in d:
         pp = d["profile_plan"]; pp["username"] = (pp.get("username") or "").lstrip("@").strip()
@@ -1365,6 +1540,7 @@ async def h_funnel(aid: int):
     acc = await get_acc(aid)
     if acc["status"] in ("dead", "banned"): raise HTTPException(400, "аккаунт мёртв — в воронку нельзя")
     if acc["status"] == "working": raise HTTPException(400, "аккаунт уже в воронке")
+    if (acc["source"] or "center") == "env": raise HTTPException(400, "аккаунт запущен из переменной сессии — он уже работает в боте")
     days = plan_for(acc, await plan_cfg())["funnel_days"]
     await pool.execute("""update center_accounts set status='working', farm_enabled=true, warmup_enabled=false, moved_at=now(),
         funnel_warmup_until=now() + make_interval(days => $2) where id=$1""", aid, days)
@@ -1376,12 +1552,13 @@ async def h_funnel(aid: int):
 
 async def h_delete(aid: int):
     acc = await get_acc(aid)
+    if (acc["source"] or "center") == "env": raise HTTPException(400, "аккаунт запущен из переменной TELEGRAM_SESSION_N — удалите переменную на Render, а не запись в центре (иначе при перезапуске он вернётся)")
     if acc["status"] == "working": raise HTTPException(400, "аккаунт работает в воронке — сначала смени статус (напр. «пауза») и подожди минуту")
     await pool.execute("delete from center_accounts where id=$1", aid); _kick_funnel(); return J({"ok": True})
 
 async def h_settings_get():
     _ncache["v"] = None
-    return J({"plan": await plan_cfg(), "gemini": await gem_cfg(), "gemini_key_set": bool(GEMINI_KEY), "funnel_base": FUNNEL_BASE,
+    return J({"plan": await plan_cfg(), "gemini": await gem_cfg(), "gemini_key_set": bool(GEMINI_KEY), "funnel_base": FUNNEL_BASE, "ai": await spamfix.settings(),
               "notify": await notify_cfg(), "notify_status": {**notifier.status(), "last_cycle": _last["cycle"], "last_cycle_info": _last["cycle_info"]}})
 
 async def h_settings_put(req: Request):
@@ -1397,7 +1574,8 @@ async def h_settings_put(req: Request):
         n["heartbeat_min"] = _clamp(n.get("heartbeat_min"), 0, 1440, 0)
         n["digest_hour"] = _clamp(n.get("digest_hour"), 0, 23, 23)
         n["spam_check_days"] = _clamp(n.get("spam_check_days"), 1, 30, 3); d["notify"] = n
-    for k in ("plan", "gemini", "notify"):
+    if "ai" in d: d["ai"] = {k: bool((d["ai"] or {}).get(k, spamfix.DEFAULT_AI[k])) for k in spamfix.DEFAULT_AI}
+    for k in ("plan", "gemini", "notify", "ai"):
         if k in d: await pool.execute("insert into center_settings(key,value) values($1,$2) on conflict(key) do update set value=excluded.value", k, d[k])
     return await h_settings_get()
 
@@ -1506,7 +1684,7 @@ def setup(app, check_auth):
     global _check_auth
     _check_auth = check_auth
     R = router; add = lambda path, fn, m: R.add_api_route(path, handler(fn), methods=[m])
-    add("", h_list, "GET")
+    add("", h_list, "GET"); add("/activity", h_activity_all, "GET"); add("/{aid:int}/activity", h_activity, "GET")
     add("/settings", h_settings_get, "GET"); add("/settings", h_settings_put, "PUT")
     add("/gemini/test", h_gem_test, "POST"); add("/bulk/start", h_bulk_start, "POST")
     add("/appeal/texts", h_appeal_texts, "GET"); add("/{aid:int}/spam/appeal", h_appeal, "POST")
