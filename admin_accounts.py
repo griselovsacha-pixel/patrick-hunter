@@ -88,11 +88,16 @@ def register(app, get_accounts, check_admin_auth, supabase_get, get_center_meta=
             w = withdrawn.get(n, {"stars": 0.0, "count": 0})
             cm = meta.get(n) or {}
             out.append({
-                "source": "center" if getattr(acc, "center_id", None) else "env",
-                "center_id": getattr(acc, "center_id", None),
+                # env — запущен из переменной TELEGRAM_SESSION_N (в центре заведён автоматически), center — перенесён из центра
+                "source": cm.get("source") or ("center" if getattr(acc, "center_id", None) else "env"),
+                "center_id": cm.get("center_id") or getattr(acc, "center_id", None),
                 "funnel_since": cm.get("funnel_since"),
                 "funnel_until": cm.get("funnel_until"),
                 "center_activity": cm.get("activity"),
+                "registered_at": cm.get("registered_at"),
+                "tracked_since": cm.get("tracked_since"),
+                "added_manual": cm.get("added_manual"),
+                "worked_days_before": cm.get("worked_days_before") or 0,
                 "account": n,
                 "label": acc.label,
                 "ready": bool(acc.ready),
