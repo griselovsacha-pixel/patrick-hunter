@@ -10,7 +10,7 @@ import hmac
 import json
 import math
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from contextlib import asynccontextmanager
 
@@ -86,6 +86,12 @@ async def run_account(acc: PatrickAccount):
         try:
             await acc.start()
             logger.info("✅ [%s] запущен", acc.label)
+            if not acc.center_id:
+                # аккаунт из переменной TELEGRAM_SESSION_N: заводим его в центре, чтобы у него были активность, спамблок и ИИ
+                try:
+                    await accounts_center.adopt_bot_account(acc)
+                except Exception as e:
+                    logger.warning("центр: не удалось подключить «%s»: %r", acc.label, e)
             return
         except asyncio.CancelledError:
             raise
@@ -183,10 +189,10 @@ async def funnel_sync_loop():
             if accounts_center.ready():
                 rows = await accounts_center.funnel_accounts()
                 wanted = {r["id"] for r in rows}
-                for acc in [a for a in accounts if a.center_id and a.center_id not in wanted]:
+                for acc in [a for a in accounts if a.center_id and not getattr(a, "env_owned", False) and a.center_id not in wanted]:
                     await _funnel_remove(acc)
-                have = {a.center_id for a in accounts if a.center_id}
-                env_tg_ids = {a.me.id for a in accounts if not a.center_id and a.me}
+                have = {a.center_id for a in accounts if a.center_id and not getattr(a, "env_owned", False)}
+                env_tg_ids = {a.me.id for a in accounts if (not a.center_id or getattr(a, "env_owned", False)) and a.me}
                 for r in rows:
                     if r["id"] in have:
                         continue
@@ -370,15 +376,19 @@ async def _center_meta() -> dict:
     out = {}
     try:
         if accounts_center.ready():
-            for cid, m in (await accounts_center.funnel_meta()).items():
-                out[accounts_center.FUNNEL_BASE + cid] = {
-                    "center_id": cid,
+            # ключ — номер аккаунта в боте (N из переменной для env-аккаунтов, 100 + id для перенесённых из центра)
+            for num, m in (await accounts_center.funnel_meta()).items():
+                out[num] = {
+                    "center_id": m["center_id"], "source": m["source"],
                     "funnel_since": m["moved_at"].isoformat() if m.get("moved_at") else None,
                     "funnel_until": m["funnel_warmup_until"].isoformat() if m.get("funnel_warmup_until") else None,
                     "registered_at": str(m["registered_at"]) if m.get("registered_at") else None,
+                    "tracked_since": m["created_at"].isoformat() if m.get("created_at") else None,
+                    "added_manual": str(m["added_manual"]) if m.get("added_manual") else None,
+                    "worked_days_before": int(m.get("worked_days_before") or 0),
                 }
-        for cid, act in (await accounts_center.funnel_activity_info()).items():
-            out.setdefault(accounts_center.FUNNEL_BASE + cid, {})["activity"] = act
+        for num, act in (await accounts_center.funnel_activity_info()).items():
+            out.setdefault(num, {})["activity"] = act
     except Exception as e:
         logger.debug("center meta: %r", e)
     return out
@@ -448,6 +458,76 @@ async def supabase_get(
 
 
 admin_accounts.register(app, lambda: accounts, check_admin_auth, supabase_get, _center_meta)  # карточки аккаунтов в админке
+
+
+@app.get("/api/admin/account-activity")
+async def admin_account_activity(account: int, kind: str = "all", limit: int = 100, days: int = 14, before: int = 0,
+                                 authorization: str | None = Header(default=None)):
+    """Единая лента аккаунта: что он делал в каналах (прочитал / реакция / комментарий — с постом и ссылкой), сессии центра,
+    действия ИИ со спамблоком + события самого бота (задания, клики, ежедневка, промокоды, выводы).
+    Работает для ВСЕХ аккаунтов: и из переменных TELEGRAM_SESSION_N, и перенесённых из центра."""
+    check_admin_auth(authorization)
+    out = {"account": {"number": account}, "summary": {"kinds": {}, "per_day": {}}, "items": [], "center": False}
+    cid = await accounts_center.center_id_by_number(account) if accounts_center.ready() else None
+    if cid:
+        data = await accounts_center.activity_for(cid, kind if kind != "bot" else "none", limit, days, before)
+        out.update(data); out["center"] = True; out["center_id"] = cid
+        for it in out["items"]:
+            it["source"] = "center"
+    if kind in ("all", "bot") and not before:
+        out["items"] = sorted(out["items"] + await _bot_events(account, days, limit), key=lambda x: str(x.get("ts")), reverse=True)[:max(1, min(limit, 300))]
+    return JSONResponse_safe(out)
+
+
+def JSONResponse_safe(data):
+    return Response(json.dumps(data, default=str, ensure_ascii=False), media_type="application/json")
+
+
+async def _bot_events(number: int, days: int, limit: int) -> list:
+    """События самого бота по аккаунту из Supabase — в той же форме, что и записи журнала центра."""
+    try:
+        rows = await supabase_get("accounts", {"select": "id", "account_number": f"eq.{number}", "limit": "1"})
+        if not rows:
+            return []
+        aid = rows[0]["id"]
+        since = (datetime.now(timezone.utc) - timedelta(days=max(1, min(days, 90)))).isoformat()
+        n = str(max(5, min(limit, 60)))
+
+        async def q(table, tcol, sel):
+            try:
+                return await supabase_get(table, {"select": sel, "account_id": f"eq.{aid}", tcol: f"gte.{since}", "order": f"{tcol}.desc", "limit": n})
+            except Exception:
+                return []
+        tasks_, clicks, daily, promos, wds = await asyncio.gather(
+            q("task_events", "completed_at", "id,task_type,completed_at,stars"),
+            q("click_events", "clicked_at", "id,clicked_at,stars"),
+            q("daily_bonus_events", "claimed_at", "id,claimed_at,stars"),
+            q("promo_events", "found_at", "id,promo_code,found_at,activated_at,status,error_reason,stars"),
+            q("withdrawals", "created_at", "id,created_at,stars,status,gift_name"))
+    except Exception as e:
+        logger.debug("bot events: %r", e)
+        return []
+
+    def star(v):
+        try:
+            return f" · +{float(v):g} ★" if v not in (None, "", 0, "0") else ""
+        except (TypeError, ValueError):
+            return ""
+    items = []
+    for r in tasks_:
+        items.append({"id": f"t{r['id']}", "ts": r["completed_at"], "kind": "bot", "kind_ru": "бот", "source": "bot", "ok": True, "title": f"Бот выполнил задание «{r.get('task_type') or '—'}»{star(r.get('stars'))}"})
+    for r in clicks:
+        items.append({"id": f"c{r['id']}", "ts": r["clicked_at"], "kind": "bot", "kind_ru": "бот", "source": "bot", "ok": True, "title": f"Бот сделал клик{star(r.get('stars'))}"})
+    for r in daily:
+        items.append({"id": f"d{r['id']}", "ts": r["claimed_at"], "kind": "bot", "kind_ru": "бот", "source": "bot", "ok": True, "title": f"Бот забрал ежедневный бонус{star(r.get('stars'))}"})
+    for r in promos:
+        ok = r.get("status") in ("activated", "success", "ok")
+        items.append({"id": f"p{r['id']}", "ts": r.get("activated_at") or r["found_at"], "kind": "bot", "kind_ru": "бот", "source": "bot", "ok": ok,
+                      "title": f"Промокод {r.get('promo_code') or ''}: {r.get('status') or '—'}" + (f" ({r['error_reason']})" if r.get("error_reason") else "") + star(r.get("stars"))})
+    for r in wds:
+        items.append({"id": f"w{r['id']}", "ts": r["created_at"], "kind": "bot", "kind_ru": "бот", "source": "bot", "ok": r.get("status") == "success",
+                      "title": f"Вывод {r.get('stars') or ''} ★ · {r.get('gift_name') or 'подарок'} · {r.get('status') or '—'}"})
+    return items
 
 import assistant                                                                       # ИИ-ассистент «Александр» на всех страницах
 assistant.setup(app, check_admin_auth, supabase_get, lambda: accounts, accounts_center)
