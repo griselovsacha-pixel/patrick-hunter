@@ -4,7 +4,7 @@
   --a-line:var(--line-2,#2c2c2c);--a-line2:var(--line,#1c1c1c);
   --a-tx:var(--tx,var(--text,#f4f4f4));--a-mu:var(--mu,var(--muted,#8c8c8c));
   --a-ac:var(--ac,var(--fg,#fff));--a-inv:var(--inv,#000);--a-gold:#d9a441;--a-gold2:#f3d58a;
-  --fig-w:clamp(132px,13vw,200px);
+  --fig-w:clamp(84px,8vw,120px);
   position:fixed;right:0;bottom:0;z-index:900;font:14px/1.45 var(--f,var(--font,Inter,system-ui,sans-serif));color:var(--a-tx);
   pointer-events:none;width:0;height:0;
 }
