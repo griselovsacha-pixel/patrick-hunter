@@ -862,7 +862,12 @@ const PROXY_LABELS = {
 function proxyBadge(p) {
     const st = (p && p.status) || "unknown";
     const cls = st === "ok" ? "online" : st === "dead" ? "offline" : st === "slow" ? "warning" : "neutral";
-    return `<span class="badge ${cls}">${PROXY_LABELS[st] || st}</span>`;
+    // «Не работает» без пояснения читалось как «аккаунт не работает» — уточняем, что речь о прокси
+    const label = p && p.configured === false ? PROXY_LABELS.none
+        : p && p.configured && st === "dead" ? "Прокси не работает"
+        : p && p.configured && st === "slow" ? "Прокси медленный"
+        : (PROXY_LABELS[st] || st);
+    return `<span class="badge ${cls}">${label}</span>`;
 }
 
 function proxyAddress(p) {
@@ -1258,6 +1263,9 @@ function setupNavigation() {
                 if (section === "learning") {
                     loadKnowledge();
                 }
+                if (section === "activity" && typeof loadCenterFeed === "function") {
+                    loadCenterFeed();
+                }
                 if (section === "accounts") {
                     loadAccountsInfo().then(() => renderAccountsTable());
                 }
@@ -1450,7 +1458,7 @@ async function loadControl(force) {
 let accInfo = {};          // номер аккаунта -> живые данные из /api/admin/accounts-info
 let ctlData = null;        // ответ /api/admin/jobs
 let ctlSel = null;         // выбранный аккаунт
-let ctlTab = "sched";      // выбранная вкладка карточки
+let ctlTab = "act";        // выбранная вкладка карточки
 let showHiddenAcc = false; // показывать ли скрытые аккаунты
 let ctlSig = "";
 
@@ -1662,6 +1670,8 @@ function renderAccountsTable() {
    ===================================================================== */
 
 const CTL_TABS = [
+    ["act", "Активность"],
+    ["spam", "Спамблок"],
     ["sched", "Расписание"],
     ["proxy", "Прокси"],
     ["warm", "Прогрев"],
@@ -1750,23 +1760,29 @@ function accountCard(a, titles) {
     const ca = i.center_activity;
     if (ca) {
         const state = !ca.enabled ? "выключена" : ca.paused ? "на паузе" : ca.starts_in_days > 0 ? `старт через ${ca.starts_in_days} дн.` : "включена";
-        const parts = [`сегодня ${ca.today_done} из ${ca.today_done + ca.today_pending} сессий`, `комментариев всего ${ca.comments_total}`];
-        if (ca.next_run) parts.push("след. сессия " + formatDate(ca.next_run));
-        if (ca.last_comment) parts.push("последний: «" + ca.last_comment + "»");
-        actCell = kv("Активность центра", escapeHtml(state), escapeHtml(parts.join(" · ")));
+        const parts = [`сегодня: прочитано ${ca.reads_today || 0} · реакций ${ca.reacts_today || 0} · комментариев ${ca.comments_today || 0}`,
+            `сессий ${ca.today_done} из ${ca.today_done + ca.today_pending}`];
+        if (ca.next_run) parts.push("след. " + formatDate(ca.next_run));
+        if (!ca.channels) parts.push("нет каналов — задайте в центре или в общем пуле");
+        actCell = kv("Активность в каналах", escapeHtml(state), escapeHtml(parts.join(" · ")));
+    } else if (i.source) {
+        actCell = kv("Активность в каналах", "подключается…", "аккаунт заводится в центре — обновится через минуту");
     }
+    const spamCell = i.center_activity ? kv("Спамблок",
+        i.center_activity.spam_status === "limited" ? "есть" : i.center_activity.spam_status === "free" ? "нет" : "не проверен",
+        escapeHtml(i.center_activity.appeal_state ? "апелляция: " + (AP_RU_JS[i.center_activity.appeal_state] || i.center_activity.appeal_state) : "вкладка «Спамблок» — проверка и снятие")) : "";
 
     const cells = [
         kv("Запущен", started, escapeHtml(startedSub)),
         funnelCell,
         actCell,
+        spamCell,
         kv("Баланс", i.balance != null && a.ready ? formatStars(i.balance) + " ★" : "—",
             i.friends != null ? `друзей ${i.friends}${typeof i.activated === "number" ? ` · активировали ${i.activated}` : ""}` : ""),
         kv("Выведено", i.withdrawn_stars != null ? formatStars(i.withdrawn_stars) + " ★" : "—",
             i.withdrawn_count != null ? `выводов: ${i.withdrawn_count}` : "нет данных"),
         kv("FloodWait / 24ч", f24 != null ? String(f24) : "—", escapeHtml(floodSub)),
-        kv("Маршрут", px.route === "proxy" ? "Прокси" : "Напрямую",
-            escapeHtml(PROXY_LABELS[px.status || "unknown"] + (px.latency_ms != null ? " · " + px.latency_ms + " мс" : ""))),
+        kv("Маршрут", routeTitle(px), escapeHtml(routeSub(px))),
         kv("Прогрев", escapeHtml(wLabel), escapeHtml(wSub)),
         kv("Защита", escapeHtml(p.state_title || "—"),
             p.cooldown_left > 0 ? "КД ещё " + fmtSec(p.cooldown_left) : "ограничений нет"),
@@ -1788,7 +1804,9 @@ function accountCard(a, titles) {
         `<button class="tab ${k === ctlTab ? "active" : ""}" data-tab="${k}">${t}</button>`).join("");
 
     let body = "";
-    if (ctlTab === "sched") body = schedPanel(a, titles);
+    if (ctlTab === "act") body = activityPanel(a);
+    else if (ctlTab === "spam") body = spamPanel(a);
+    else if (ctlTab === "sched") body = schedPanel(a, titles);
     else if (ctlTab === "proxy") body = routePanel(a);
     else if (ctlTab === "warm") body = warmupPanel(a);
     else if (ctlTab === "prot") body = protectionPanel(a);
@@ -1858,6 +1876,281 @@ function bindControlUI() {
     bindControlPanels();
 }
 
+
+/* =====================================================================
+   МАРШРУТ: понятные подписи (раньше «Напрямую · Не работает» читалось как «аккаунт не работает»)
+   ===================================================================== */
+function routeTitle(px) {
+    if (px.route === "proxy") return "Через прокси";
+    if (px.configured && px.failed_over) return "Напрямую (авария)";
+    return "Напрямую";
+}
+function routeSub(px) {
+    const ms = px.latency_ms != null ? " · " + px.latency_ms + " мс" : "";
+    if (!px.configured) return "прокси не задан — IP Render" + ms;
+    if (px.route === "proxy") return "прокси: " + (PROXY_LABELS[px.status || "unknown"] || "").toLowerCase() + ms;
+    if (px.failed_over) return "прокси не отвечает — временно IP Render";
+    if (px.mode === "off") return "прокси отключён вручную — IP Render" + ms;
+    return "прокси: " + (PROXY_LABELS[px.status || "unknown"] || "").toLowerCase() + " — IP Render" + ms;
+}
+
+/* =====================================================================
+   ВКЛАДКА «АКТИВНОСТЬ»: что именно делал аккаунт — какой пост прочитал, какую реакцию поставил,
+   какой комментарий и куда написал; плюс события бота. Работает для ВСЕХ аккаунтов.
+   ===================================================================== */
+const actSt = {};          // номер аккаунта -> { kind, limit, data, loading, err }
+const ACT_FILTERS = [
+    ["all", "Все"], ["read", "Прочитано"], ["react", "Реакции"], ["comment", "Комментарии"],
+    ["session,join,profile,error", "Сессии"], ["spam,appeal", "Спамблок / ИИ"], ["bot", "Бот"],
+];
+const KIND_CLS = { read: "k-read", react: "k-react", comment: "k-comment", join: "k-join", session: "k-session",
+    profile: "k-session", spam: "k-spam", appeal: "k-spam", error: "k-err", bot: "k-bot" };
+const safeHref = u => /^https?:\/\//i.test(u || "") ? u : "";
+const kyivDay = ts => new Date(ts).toLocaleDateString("ru-RU", { timeZone: "Europe/Kyiv", weekday: "short", day: "numeric", month: "long" });
+const kyivTime = ts => new Date(ts).toLocaleTimeString("ru-RU", { timeZone: "Europe/Kyiv", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+
+async function loadActivity(n, force) {
+    const st = actSt[n] || (actSt[n] = { kind: "all", limit: 100 });
+    if (st.loading) return;
+    st.loading = true; st.err = null;
+    try {
+        const r = await fetch(`/api/admin/account-activity?account=${n}&kind=${encodeURIComponent(st.kind)}&limit=${st.limit}&days=14`,
+            { credentials: "same-origin", cache: "no-store" });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        st.data = await r.json(); st.at = Date.now();
+    } catch (e) { st.err = e.message; }
+    st.loading = false;
+    if (document.getElementById("section-control").classList.contains("active") && ctlSel === n && (ctlTab === "act" || ctlTab === "spam")) {
+        const keep = document.querySelector("#ctl-list .tab-body");
+        const y = window.scrollY;
+        renderControl();
+        window.scrollTo(0, y);
+    }
+}
+
+function itemTitle(it) {
+    const pid = it.post_id ? ` #${it.post_id}` : "", ch = it.channel ? ` · ${it.channel}` : "";
+    switch (it.kind) {
+        case "read": return `Прочитан пост${pid}${ch}`;
+        case "react": return `${it.emoji || "👍"} Реакция на пост${pid}${ch}`;
+        case "comment": return `Комментарий под постом${pid}${ch}`;
+        case "join": return `Вступил${ch}`;
+        default: return it.title || it.text || it.kind_ru || it.kind;
+    }
+}
+
+function feedItemHtml(it, withAcc) {
+    const link = safeHref(it.post_url);
+    const cls = (KIND_CLS[it.kind] || "") + (it.ok === false ? " bad" : "");
+    let body = `<div class="af-title">${escapeHtml(itemTitle(it))}</div>`;
+    if (it.kind === "comment" && it.text) body += `<div class="af-quote af-mine">«${escapeHtml(it.text)}»</div>`;
+    if (it.kind === "join" && it.text) body += `<div class="af-meta">${escapeHtml(it.text)}</div>`;
+    if (["session", "profile", "error", "spam", "appeal"].includes(it.kind) && it.text) body += `<div class="af-meta">${escapeHtml(it.text)}</div>`;
+    if (it.post_text && ["read", "react", "comment"].includes(it.kind)) body += `<div class="af-quote">${it.kind === "comment" ? "пост: " : ""}«${escapeHtml(it.post_text)}»</div>`;
+    const meta = [];
+    if (link) meta.push(`<a href="${escapeHtml(link)}" target="_blank" rel="noopener">${it.kind === "comment" ? "открыть комментарий ↗" : "открыть пост ↗"}</a>`);
+    if (it.meta && it.meta.views) meta.push(`${formatNumber(it.meta.views)} просм.`);
+    if (it.meta && it.meta.funnel) meta.push("фон. активность в воронке");
+    if (meta.length) body += `<div class="af-meta">${meta.join(" · ")}</div>`;
+    return `<div class="af-item ${cls}">
+        <span class="af-time">${kyivTime(it.ts)}</span>
+        <span class="af-kind">${escapeHtml(it.kind_ru || it.kind)}</span>
+        <div class="af-main">${withAcc ? `<div class="af-acc">${escapeHtml(it.label || "аккаунт " + it.account_id)}</div>` : ""}${body}</div>
+    </div>`;
+}
+
+function feedHtml(items, withAcc) {
+    if (!items.length) return "";
+    let day = "", out = "";
+    for (const it of items) {
+        const d = kyivDay(it.ts);
+        if (d !== day) { day = d; out += `<div class="af-day">${escapeHtml(d)}</div>`; }
+        out += feedItemHtml(it, withAcc);
+    }
+    return out;
+}
+
+function activityPanel(a) {
+    const n = a.account, i = accInfo[n] || {};
+    const st = actSt[n] || (actSt[n] = { kind: "all", limit: 100 });
+    if (!st.data && !st.loading && !st.err) loadActivity(n);
+    const d = st.data;
+    const chips = ACT_FILTERS.map(([k, t]) =>
+        `<button class="af-chip ${st.kind === k ? "active" : ""}" data-afk="${escapeHtml(k)}" data-n="${n}">${t}</button>`).join("");
+    let head = "";
+    if (d && d.center) {
+        const K = d.summary.kinds || {};
+        const tile = (k, label) => {
+            const x = K[k] || { today: 0, week: 0, total: 0 };
+            return `<div class="af-tile"><i>${label}</i><b>${x.today}</b><span>сегодня · ${x.week} за 7 дн. · ${x.total} всего</span></div>`;
+        };
+        const ca = i.center_activity || {};
+        const warn = [];
+        if (ca && ca.enabled === false) warn.push("Фоновая активность выключена в «Настройках плана» центра.");
+        if (ca && ca.paused) warn.push("Фоновая активность этого аккаунта поставлена на паузу (3 неудачные сессии подряд) — смотрите ошибки ниже.");
+        if (ca && ca.channels === 0) warn.push("У аккаунта нет каналов: задайте их в карточке центра или добавьте не менее 5 в общий пул — иначе читать нечего.");
+        if (d.spam && d.spam.status === "limited") warn.push("На аккаунте спамблок: комментарии не пишутся (чтение и реакции работают). Вкладка «Спамблок».");
+        if (d.flood_until && d.flood_until * 1000 > Date.now()) warn.push("FloodWait до " + new Date(d.flood_until * 1000).toLocaleTimeString("ru-RU", { timeZone: "Europe/Kyiv", hour: "2-digit", minute: "2-digit" }) + ": задачи пропускаются.");
+        head = `<div class="af-tiles">${tile("read", "Прочитано постов")}${tile("react", "Реакций")}${tile("comment", "Комментариев")}${tile("session", "Сессий")}</div>`
+            + warn.map(w => `<div class="banner warn">${ico("alert", "")}<div>${escapeHtml(w)}</div></div>`).join("")
+            + `<p class="hint" style="margin:0 0 10px">${d.next_session ? "Следующая сессия: <b>" + escapeHtml(formatDate(d.next_session)) + "</b>. " : "Сессий в плане пока нет. "}`
+            + `Время — по Киеву. Журнал хранится 14 дней.</p>`;
+    }
+    let list;
+    if (st.err) list = `<div class="empty">Не удалось загрузить: ${escapeHtml(st.err)} <button class="kn-btn" data-afreload="${n}">Повторить</button></div>`;
+    else if (!d) list = `<div class="empty">Загружаю…</div>`;
+    else if (!d.center && !d.items.length) list = `<div class="empty">Аккаунт ещё не подключён к центру (это происходит автоматически через ~минуту после запуска). Журнал чтения, реакций и комментариев появится после подключения.</div>`;
+    else if (!d.items.length) list = `<div class="empty">В этом разделе пока нет записей. Журнал по каждому посту ведётся с момента установки обновления — новые сессии появятся здесь.</div>`;
+    else list = `<div class="af-feed">${feedHtml(d.items, false)}</div>`
+        + (d.next_before && st.limit < 300 ? `<div class="btn-row"><button class="kn-btn" data-afmore="${n}">Показать ещё</button></div>` : "");
+    return `${head}<div class="af-chips">${chips}<button class="kn-btn" style="margin-left:auto" data-afreload="${n}">Обновить</button></div>${list}`;
+}
+
+document.addEventListener("click", e => {
+    const t = e.target.closest("[data-afk],[data-afmore],[data-afreload]");
+    if (!t) return;
+    const n = Number(t.dataset.n || t.dataset.afmore || t.dataset.afreload);
+    const st = actSt[n] || (actSt[n] = { kind: "all", limit: 100 });
+    if (t.dataset.afk) { st.kind = t.dataset.afk; st.limit = 100; st.data = null; }
+    if (t.dataset.afmore) st.limit = Math.min(300, st.limit + 100);
+    st.err = null; renderControl(); loadActivity(n, true);
+});
+setInterval(() => {                                   // пока открыта вкладка «Активность» — обновляем ленту
+    if (document.hidden || ctlTab !== "act" || !ctlSel) return;
+    if (!document.getElementById("section-control").classList.contains("active")) return;
+    const st = actSt[ctlSel]; if (st && st.data) loadActivity(ctlSel, true);
+}, 30000);
+
+/* ---- общая лента всех аккаунтов (раздел «Активность») ---- */
+async function loadCenterFeed() {
+    const box = $("center-feed");
+    if (!box) return;
+    try {
+        const r = await fetch("/api/accounts/activity?limit=80&days=7", { credentials: "same-origin", cache: "no-store" });
+        const d = await r.json();
+        if (!r.ok) throw new Error(d.error || d.detail || "HTTP " + r.status);
+        box.innerHTML = d.items.length ? `<div class="af-feed">${feedHtml(d.items, true)}</div>`
+            : `<div class="empty">Пока записей нет: журнал появится после первых сессий чтения/реакций.</div>`;
+    } catch (e) {
+        box.innerHTML = `<div class="empty">Центр аккаунтов недоступен: ${escapeHtml(e.message)}</div>`;
+    }
+}
+
+/* =====================================================================
+   ВКЛАДКА «СПАМБЛОК»: проверка и снятие для ВСЕХ аккаунтов. ИИ сам ведёт переписку с @SpamBot:
+   выбирает кнопки, пишет английский текст по данным аккаунта. Проверку «я не робот» проходит только человек.
+   ===================================================================== */
+const AP_RU_JS = { free: "спамблока нет ✓", captcha: "нужна проверка на робота (вручную)", mistake: "найдена кнопка «это ошибка»",
+    ask_text: "бот просит текст жалобы", submitted: "жалоба отправлена — ждём решения", unknown: "нужно ваше решение", limited: "спамблок активен" };
+const spSt = {};
+let aiCfg = null;
+
+async function cjson(method, url, body) {
+    const r = await fetch(url, { method, credentials: "same-origin", headers: body ? { "Content-Type": "application/json" } : {}, body: body ? JSON.stringify(body) : undefined });
+    let d = {}; try { d = await r.json(); } catch (_) {}
+    if (!r.ok) throw new Error(d.error || d.detail || "HTTP " + r.status);
+    return d;
+}
+
+async function loadSpam(n) {
+    const st = spSt[n] || (spSt[n] = {});
+    if (st.loading) return;
+    st.loading = true;
+    try {
+        const r = await fetch(`/api/admin/account-activity?account=${n}&kind=spam,appeal&limit=30&days=30`, { credentials: "same-origin", cache: "no-store" });
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        st.data = await r.json();
+        if (!aiCfg) { try { aiCfg = (await cjson("GET", "/api/accounts/settings")).ai || {}; } catch (_) { aiCfg = {}; } }
+    } catch (e) { st.err = e.message; }
+    st.loading = false;
+    if (ctlTab === "spam" && ctlSel === n) renderControl();
+}
+
+function spamPanel(a) {
+    const n = a.account, i = accInfo[n] || {}, cid = i.center_id;
+    if (!cid) return `<div class="empty">Аккаунт ещё не подключён к центру — это происходит автоматически через ~минуту после запуска. Затем здесь появятся проверка и снятие спамблока.</div>`;
+    const st = spSt[n] || (spSt[n] = {});
+    if (!st.data && !st.loading && !st.err) loadSpam(n);
+    const d = st.data, sp = (d && d.spam) || {}, ap = sp.appeal || {};
+    const status = sp.status === "limited" ? "есть" : sp.status === "free" ? "нет" : "не проверен";
+    const steps = (ap.ai_steps || []).map(s => `<div class="sp-step"><b>${s.step}. ${s.by === "ИИ" ? "ИИ" : "правило"}: ${escapeHtml(({ click: "нажал кнопку", send_text: "отправил текст", wait: "ждёт", stop: "остановился" })[s.action] || s.action)}</b>
+        <span>${escapeHtml(s.detail ? "«" + s.detail.slice(0, 200) + "»" : "")} ${escapeHtml(s.why || "")}</span></div>`).join("");
+    const res = st.result;
+    let resHtml = "";
+    if (st.busy) resHtml = `<div class="sp-box"><span class="muted">ИИ работает с @SpamBot… (до 1–2 минут, страницу можно не закрывать)</span></div>`;
+    else if (st.error) resHtml = `<div class="banner warn">${ico("alert", "")}<div>${escapeHtml(st.error)}</div></div>`;
+    else if (res) {
+        const b = res.bot || {};
+        const btns = (b.buttons || []).filter(x => x.kind === "click").map(x => `<button class="kn-btn" data-spclick="${x.i}" data-n="${n}">Нажать: ${escapeHtml(x.text)}</button>`).join("");
+        resHtml = `<div class="sp-box"><b>${escapeHtml(res.state_ru || res.state)}</b>
+            ${res.ai && res.ai.stopped_because ? `<p class="hint">${escapeHtml(res.ai.stopped_because)}</p>` : ""}
+            ${(res.actions || []).length ? `<p class="hint">Выполнено: ${(res.actions || []).map(escapeHtml).join(" → ")}</p>` : ""}
+            ${res.sent_text ? `<div class="af-quote af-mine">${escapeHtml(res.sent_text)}</div>` : ""}
+            <div class="af-quote">${escapeHtml(b.text || "(пусто)")}</div>
+            ${btns ? `<div class="btn-row">${btns}</div>` : ""}
+            ${(b.links || []).length ? `<p class="hint">Ссылки от бота: ${(b.links || []).map(u => safeHref(u) ? `<a href="${escapeHtml(u)}" target="_blank" rel="noopener">${escapeHtml(u)}</a>` : "").join("<br>")}</p>` : ""}</div>`;
+    }
+    const human = ap.state === "captcha" || (res && res.state === "captcha");
+    const hist = d ? d.items.map(it => feedItemHtml(it, false)).join("") : "";
+    return `<div class="two-col">
+        <div>
+            <h4 class="pn-h">Состояние</h4>
+            ${lr("Спамблок", `<b>${status}</b>`)}
+            ${lr("Проверен", sp.checked_at ? escapeHtml(formatDate(sp.checked_at)) : "—")}
+            ${lr("Апелляция", escapeHtml(ap.state ? (AP_RU_JS[ap.state] || ap.state) : "не начиналась"))}
+            ${ap.text_sent_at ? lr("Жалоба отправлена", escapeHtml(formatDate(ap.text_sent_at * 1000))) : ""}
+            ${sp.text ? `<div class="af-quote" style="margin-top:12px">Ответ @SpamBot: ${escapeHtml(sp.text)}</div>` : ""}
+            ${human ? `<div class="banner bad">${ico("alert", "")}<div>@SpamBot просит пройти проверку «я не робот». Её нельзя пройти автоматически: откройте этот аккаунт в Telegram → @SpamBot и пройдите её, затем нажмите «Продолжить».</div></div>` : ""}
+            <h4 class="pn-h">Автопилот</h4>
+            <label class="inline-f" style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" id="sp-auto" ${aiCfg && aiCfg.spam_autopilot !== false ? "checked" : ""}>
+                <span>ИИ сам снимает спамблок у всех аккаунтов, как только монитор его обнаружит (не чаще раза в 6 ч; жалоба — не чаще раза в 72 ч)</span></label>
+            <label class="inline-f" style="display:flex;gap:8px;align-items:flex-start;margin-top:8px"><input type="checkbox" id="sp-auto-text" ${aiCfg && aiCfg.auto_send_text !== false ? "checked" : ""}>
+                <span>Автопилоту можно самому отправлять текст жалобы (иначе он остановится и спросит)</span></label>
+        </div>
+        <div>
+            <h4 class="pn-h">Действия</h4>
+            <div class="btn-row" style="margin-top:0">
+                <button class="kn-btn kn-primary" data-spaction="ai" data-n="${n}" ${st.busy || a.dead ? "disabled" : ""}>🤖 ИИ снимает спамблок</button>
+                <button class="kn-btn" data-spaction="ai_resume" data-n="${n}" ${st.busy || a.dead ? "disabled" : ""}>Продолжить после проверки</button>
+                <button class="kn-btn" data-spaction="check" data-n="${n}" ${st.busy || a.dead ? "disabled" : ""}>Проверить сейчас</button>
+            </div>
+            <p class="hint">ИИ откроет @SpamBot от имени аккаунта, сам выберет кнопки и, если бот попросит, напишет жалобу на английском из реальных данных аккаунта (страна, возраст, активность, ответ бота) — ничего не выдумывая. Платные кнопки (Premium и др.) он не нажимает.</p>
+            ${resHtml}
+            ${steps ? `<h4 class="pn-h">Что делал ИИ в последний раз</h4>${steps}` : ""}
+            <p class="hint"><a href="/accounts#${cid}" class="kn-btn" style="display:inline-flex">Полная карточка в Центре аккаунтов ↗</a> — ручной режим и выбор текста.</p>
+        </div>
+    </div>
+    ${hist ? `<h4 class="pn-h" style="margin-top:26px">История спамблока и апелляций</h4><div class="af-feed">${hist}</div>` : ""}`;
+}
+
+document.addEventListener("click", async e => {
+    const t = e.target.closest("[data-spaction],[data-spclick]");
+    if (!t) return;
+    const n = Number(t.dataset.n), i = accInfo[n] || {}, cid = i.center_id, st = spSt[n] || (spSt[n] = {});
+    if (!cid || st.busy) return;
+    const act = t.dataset.spaction || "click";
+    if (act === "ai" && !confirm("Запустить ИИ-автопилот?\nОн откроет @SpamBot от имени аккаунта, сам нажмёт нужные кнопки и при необходимости отправит жалобу (не чаще раза в 72 ч).")) return;
+    st.busy = true; st.error = null; renderControl();
+    try {
+        if (act === "check") {
+            await cjson("POST", `/api/accounts/${cid}/refresh?spam=1`);
+            st.result = null;
+        } else {
+            st.result = await cjson("POST", `/api/accounts/${cid}/spam/appeal`, act === "click" ? { cmd: "click:" + t.dataset.spclick } : { cmd: act });
+        }
+    } catch (err) { st.error = err.message; }
+    st.busy = false;
+    await Promise.all([loadAccountsInfo(), loadSpam(n)]);
+    renderControl();
+});
+document.addEventListener("change", async e => {
+    if (!["sp-auto", "sp-auto-text"].includes(e.target.id)) return;
+    try {
+        aiCfg = (await cjson("PUT", "/api/accounts/settings", { ai: {
+            spam_autopilot: document.getElementById("sp-auto").checked, auto_send_text: document.getElementById("sp-auto-text").checked } })).ai;
+        $("ctl-status").textContent = "Настройка автопилота сохранена";
+    } catch (err) { $("ctl-status").textContent = "Не сохранилось: " + err.message; }
+});
 
 /* ===== Хронология аккаунта: живой отсчёт + ручные даты (хранятся в этом браузере) ===== */
 function accMeta(n) {
