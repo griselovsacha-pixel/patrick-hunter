@@ -66,8 +66,13 @@
 
   /* ───── сеть ───── */
   async function call(path, body, method) {
-    const r = await fetch('/api/assistant' + path, { method: method || 'POST', credentials: 'same-origin',
-      headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 160000);   // без таймаута зависший запрос «думает» вечно
+    let r;
+    try {
+      r = await fetch('/api/assistant' + path, { method: method || 'POST', credentials: 'same-origin', signal: ctl.signal,
+        headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+    } catch (e) { throw new Error(e.name === 'AbortError' ? 'сервер не ответил вовремя — попробуй ещё раз' : (e.message || 'нет связи с сервером')); }
+    finally { clearTimeout(tm); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(j.error || j.detail || (r.status === 401 ? 'нужно войти в админку' : 'HTTP ' + r.status));
     return j;
@@ -120,7 +125,7 @@
       box.appendChild(d);
       if (m.proposal) {
         const c = document.createElement('div'); c.className = 'ph-m a ph-wide'; box.appendChild(c);
-        if (m.applied) c.innerHTML = '<span class="ph-ok">✓ Применено.</span>'; else showProposal(m.proposal, c, () => { m.applied = true; save(); });
+        if (m.applied) c.innerHTML = '<span class="ph-ok">✓ Применено.</span>' + (m.result ? ' ' + esc(m.result) : ''); else showProposal(m.proposal, c, a => { m.applied = true; m.result = a ? ((a.errors && a.errors.length ? 'Ошибки: ' + a.errors.join('; ') : 'Всё выполнено') + (a.notes && a.notes.length ? ' · ' + a.notes.join(' · ') : '')) : ''; save(); });
       }
       if (m.meta) { const t = document.createElement('div'); t.className = 'ph-meta'; t.textContent = m.meta; box.appendChild(t); }
     });
@@ -253,8 +258,9 @@
     const res = host || el('ph-res'); res.querySelectorAll('button').forEach(b => b.disabled = true);
     try {
       const a = await call('/setup/apply', { token: r.token, start: !!start });
-      res.innerHTML = `<div class="ph-note"><span class="ph-ok">${a.errors && a.errors.length ? 'Применено частично.' : '✓ Применено.'}</span> ${a.started ? 'Прогрев запущен.' : ''}${a.errors && a.errors.length ? ' Ошибки: ' + esc(a.errors.join('; ')) : ''}${a.start_error ? ' Прогрев не запущен: ' + esc(a.start_error) : ''}</div>`;
-      if (done) done(); refreshHost();
+      const bad = a.errors && a.errors.length, cnt = a.total != null ? ` (${a.done} из ${a.total})` : '';
+      res.innerHTML = `<div class="ph-note"><span class="ph-ok">${bad ? 'Применено частично' + cnt + '.' : '✓ Применено' + cnt + '.'}</span> ${a.started ? 'Прогрев запущен.' : ''}${bad ? ' Ошибки: ' + esc(a.errors.join('; ')) : ''}${a.start_error ? ' Прогрев не запущен: ' + esc(a.start_error) : ''}${a.notes && a.notes.length ? '<ul>' + a.notes.map(n => '<li>' + esc(n) + '</li>').join('') + '</ul>' : ''}</div>`;
+      if (done) done(a); refreshHost();
     } catch (e) { res.innerHTML = `<div class="ph-note">Не применилось: ${esc(e.message)}</div>`; }
   }
   function refreshHost() {   // обновить страницу-хозяина, чтобы увидеть новые настройки
