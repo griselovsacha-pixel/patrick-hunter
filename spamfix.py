@@ -291,8 +291,11 @@ async def run(c, acc, body=None, trigger="manual"):
 async def _notify(aid, st, sn, steps, trigger):
     links = "\n".join(ac.esc(u) for u in sn["links"][:3])
     if st == "captcha":
-        await ac.event(aid, "<b>Нужна проверка на робота</b> в @SpamBot — её пройдёт только человек (автопилот её не обходит)" + (f":\n{links}" if links else " — откройте этот аккаунт в Telegram → @SpamBot") +
-                       "\nПосле этого автопилот продолжит сам (проверяет примерно раз в 25 минут) или нажмите «Продолжить» в карточке.", "crit", key="appeal-captcha", ttl=3 * 3600)
+        await ac.event(aid, "<b>Требуется ручная проверка</b>\n\n"
+                       "Откройте @SpamBot в этом аккаунте и пройдите проверку." +
+                       (f"\n{links}" if links else "") +
+                       "\n\nЗатем нажмите «Продолжить» в карточке аккаунта."
+                       "\nАвтопроверка: примерно раз в 25 минут.", "crit", key="appeal-captcha", ttl=3 * 3600)
     elif st == "submitted":
         await ac.event(aid, "ИИ отправил жалобу на спамблок. Результат — после перепроверки (каждые 12 ч), автопилот сообщит.", "ok")
     elif st == "unknown" or (steps and steps[-1]["action"] == "stop" and st not in ("free",)):
@@ -318,3 +321,4 @@ async def maybe_auto(c, acc):
     await ac._save_appeal(acc["id"], last_auto_at=now)
     await ac.event(acc["id"], "Обнаружен спамблок — <b>ИИ-автопилот начинает снимать его сам</b>.", "info", key="appeal-auto", ttl=3600)
     return await run(c, acc, {"cmd": "ai"}, trigger="auto")
+
