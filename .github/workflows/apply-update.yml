@@ -1,0 +1,56 @@
+name: Apply update archive
+
+# Положи архив в updates/ (например updates/update.zip) и сделай push в main —
+# файлы распакуются в корень репозитория, изменения закоммитятся, архив удалится.
+# Render (или другой хостинг), подключённый к ветке, сам задеплоит новый коммит.
+on:
+  push:
+    branches: [main]
+    paths: ["updates/*.zip"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: apply-update
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unpack archives
+        id: unpack
+        run: |
+          shopt -s nullglob
+          files=(updates/*.zip)
+          if [ ${#files[@]} -eq 0 ]; then echo "found=0" >> "$GITHUB_OUTPUT"; echo "Нет архивов в updates/"; exit 0; fi
+          for z in $(printf '%s\n' "${files[@]}" | sort); do
+            echo "::group::$z"
+            python tools/apply_update.py "$z"
+            echo "::endgroup::"
+            git rm -q --cached -f "$z" 2>/dev/null || true
+            rm -f "$z"
+          done
+          echo "found=1" >> "$GITHUB_OUTPUT"
+
+      - name: Check Python syntax
+        if: steps.unpack.outputs.found == '1'
+        run: python -m compileall -q . -x '(\.git|\.github)' 
+
+      - name: Commit and push
+        if: steps.unpack.outputs.found == '1'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then echo "Изменений нет"; exit 0; fi
+          git commit -m "Update from archive"
+          git push
