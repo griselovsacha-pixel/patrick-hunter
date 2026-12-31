@@ -248,6 +248,9 @@ async def lifespan(app: FastAPI):
         logger.error("DB: автонастройка не выполнена: %s", e)
     _background_tasks.append(asyncio.create_task(db_migrate.maintenance_loop()))
 
+    import auto_withdraw
+    _background_tasks.append(asyncio.create_task(auto_withdraw.loop(lambda: accounts)))
+
     # Центр аккаунтов (свои таблицы center_*). Его сбой не должен мешать боту.
     accounts_center.CLIENT_PROVIDER = _center_client
     accounts_center.FUNNEL_STATUS = _funnel_status

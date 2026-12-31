@@ -6,15 +6,49 @@ TgLogger — единая точка логирования в группу (с�
 """
 import asyncio
 import datetime
+import html
 import logging
+import os
+import re
 
+from telethon.extensions import html as tl_html
 from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.errors import UserAlreadyParticipantError, InviteHashInvalidError
 
 from config import LOG_GROUP_INVITE, TIMEZONE_OFFSET
 from antiban import safe_call
+import center_notify
+import premium_emoji
 
 logger = logging.getLogger(__name__)
+
+# Если задан LOG_BOT_CHAT_ID (и токен бота CENTER_NOTIFY_BOT_TOKEN) — логи шлёт бот, иначе юзербот в группу
+LOG_BOT_CHAT_ID = (os.getenv("LOG_BOT_CHAT_ID") or "").strip()
+_bot = center_notify.Notifier()
+if LOG_BOT_CHAT_ID:
+    _bot.chat_id = LOG_BOT_CHAT_ID
+
+
+def _esc(s: str) -> str:
+    return re.sub(r"`([^`\n]+)`", r"<code>\1</code>", html.escape(s, quote=False))
+
+
+def format_card(label: str, action: str, error: str = None) -> str:
+    """Карточка лога: заголовок, подробности цитатой, ошибка отдельно, подпись с аккаунтом и временем."""
+    title, _, body = action.strip().partition("\n")
+    body = body.strip()
+    if len(body) > 2500:
+        body = body[:2500] + "…"
+    if not title[:1] or title[0].isalnum():
+        title = ("⚠️ " if error else "ℹ️ ") + title
+    out = [f"<b>{_esc(title[:500])}</b>"]
+    if body:
+        tag = "blockquote expandable" if body.count("\n") >= 5 else "blockquote"
+        out.append(f"<{tag}>{_esc(body)}</blockquote>")
+    if error:
+        out.append(f"<blockquote>❌ <b>Ошибка:</b> {_esc(str(error)[:600])}</blockquote>")
+    out.append(f"👤 <i>{html.escape(label)}</i>  🕐 <i>{_now_str()}</i>")
+    return "\n".join(out)
 
 
 def _now_str() -> str:
@@ -102,17 +136,36 @@ class TgLogger:
                 pass
 
     async def _deliver(self, action: str, error: str, pin: bool):
-        line = f"🕐 {_now_str()} [{self.label}]\n{action}\n" + (f"❌ ОШИБКА: {error}" if error else "✅ OK")
         if self.db:
             await self.db.log("ERROR" if error else "INFO", "telegram", action, error=error)
+
+        card = format_card(self.label, action, error)
+        if LOG_BOT_CHAT_ID and _bot.configured():
+            ok, err = await _bot.post(card, silent=not error, pin=bool(pin or error))
+            if ok:
+                return
+            logger.warning(f"[{self.label}] Бот логов не доставил ({err}) — шлю через аккаунт")
 
         if not self.group_entity:
             return
         try:
-            msg = await safe_call(
-                lambda: self.client.send_message(self.group_entity, line),
-                action="log_to_group", protection=self.protection, kind="log",
-            )
+            await premium_emoji.load_from_client(self.client)
+            text, ents = tl_html.parse(card.replace("<blockquote expandable>", "<blockquote>"))
+            code = [(e.offset, e.length) for e in ents if type(e).__name__ == "MessageEntityCode"]
+            custom = premium_emoji.entities(text, skip=code)
+
+            async def send(extra):
+                return await safe_call(
+                    lambda: self.client.send_message(self.group_entity, text, link_preview=False,
+                                                     formatting_entities=ents + extra),
+                    action="log_to_group", protection=self.protection, kind="log")
+
+            try:
+                msg = await send(custom)
+            except Exception:
+                if not custom:
+                    raise
+                msg = await send([])   # нет Premium / эмодзи недоступен — без анимации
             if pin or error:
                 try:
                     await safe_call(lambda: self.client.pin_message(self.group_entity, msg, notify=bool(error)),

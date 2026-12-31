@@ -13,14 +13,35 @@ ENV:
     и пишется в лог сервера — основная работа не страдает.
 """
 import asyncio
+import html
 import logging
 import os
+import re
 import time
+
+import premium_emoji
 
 logger = logging.getLogger("accounts_center.notify")
 
 API = "https://api.telegram.org"
 MAX_LEN = 3900
+
+
+def _chunks(text: str):
+    """Режет длинный текст по строкам, чтобы не разрывать HTML-теги посередине."""
+    cur = ""
+    for line in (text or "").splitlines(True):
+        while len(line) > MAX_LEN:
+            if cur:
+                yield cur
+                cur = ""
+            yield line[:MAX_LEN]
+            line = line[MAX_LEN:]
+        if len(cur) + len(line) > MAX_LEN:
+            yield cur
+            cur = ""
+        cur += line
+    yield cur
 
 
 class Notifier:
@@ -90,44 +111,54 @@ class Notifier:
             self._ses = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20))
         return self._ses
 
-    async def post(self, text: str, silent: bool = False) -> tuple[bool, str]:
+    async def post(self, text: str, silent: bool = False, pin: bool = False) -> tuple[bool, str]:
         """Одна отправка (с ретраями). Возвращает (успех, описание ошибки)."""
         if not self.configured():
             return False, "не задан CENTER_NOTIFY_BOT_TOKEN"
+        base = f"{API}/bot{self.token}"
         err = ""
-        for chunk_start in range(0, max(len(text), 1), MAX_LEN):
-            chunk = text[chunk_start:chunk_start + MAX_LEN]
-            for attempt in range(3):
+        for chunk in _chunks(text):
+            try:
+                await premium_emoji.load_from_bot(await self._session(), base)
+            except Exception as e:
+                logger.debug("premium emoji: %r", e)
+            rich = premium_emoji.html(chunk)
+            payload = {"chat_id": self.chat_id, "text": rich, "parse_mode": "HTML",
+                       "disable_web_page_preview": True, "disable_notification": silent}
+            attempt = 0
+            while attempt < 3:
                 try:
                     ses = await self._session()
-                    async with ses.post(f"{API}/bot{self.token}/sendMessage", json={
-                        "chat_id": self.chat_id, "text": chunk, "parse_mode": "HTML",
-                        "disable_web_page_preview": True, "disable_notification": silent}) as r:
+                    async with ses.post(f"{base}/sendMessage", json=payload) as r:
                         j = await r.json(content_type=None)
                     if j.get("ok"):
                         err = ""
+                        if pin:
+                            async with ses.post(f"{base}/pinChatMessage", json={
+                                    "chat_id": self.chat_id, "message_id": j["result"]["message_id"],
+                                    "disable_notification": silent}) as p:
+                                await p.read()
                         break
                     code, desc = j.get("error_code"), j.get("description", "")
+                    err = f"{code} {desc}"
                     if code == 429:
                         await asyncio.sleep(min(float((j.get("parameters") or {}).get("retry_after", 5)) + 1, 60))
-                        err = "429 too many requests"
+                    elif code == 400 and payload["text"] != chunk:      # премиум-эмодзи не приняты — без них
+                        payload["text"] = chunk
                         continue
-                    if code == 400 and "parse" in desc.lower():       # сломанная HTML-разметка — шлём простым текстом
-                        import re
-                        plain = re.sub(r"<[^>]+>", "", chunk)
-                        async with ses.post(f"{API}/bot{self.token}/sendMessage", json={
-                                "chat_id": self.chat_id, "text": plain, "disable_web_page_preview": True}) as r2:
-                            j2 = await r2.json(content_type=None)
-                        if j2.get("ok"):
-                            err = ""
-                            break
-                    err = f"{code} {desc}"
-                    break                                              # 400/401/403/404: повтор бессмысленен
+                    elif code == 400 and "parse_mode" in payload:       # сломанная разметка — простым текстом
+                        payload.pop("parse_mode")
+                        payload["text"] = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+                        continue
+                    else:
+                        break                                           # 401/403/404: повтор бессмысленен
                 except asyncio.CancelledError:
                     raise
                 except Exception as e:
-                    err = f"{type(e).__name__}: {e}"
+                    # текст исключения aiohttp может содержать URL с токеном
+                    err = type(e).__name__
                     await asyncio.sleep(2 * (attempt + 1))
+                attempt += 1
             if err:
                 return False, err
         return True, ""
