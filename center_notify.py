@@ -20,6 +20,7 @@ import re
 import time
 
 import premium_emoji
+from log_layout import html_chunks
 
 logger = logging.getLogger("accounts_center.notify")
 
@@ -28,20 +29,14 @@ MAX_LEN = 3900
 
 
 def _chunks(text: str):
-    """Режет длинный текст по строкам, чтобы не разрывать HTML-теги посередине."""
-    cur = ""
-    for line in (text or "").splitlines(True):
-        while len(line) > MAX_LEN:
-            if cur:
-                yield cur
-                cur = ""
-            yield line[:MAX_LEN]
-            line = line[MAX_LEN:]
-        if len(cur) + len(line) > MAX_LEN:
-            yield cur
-            cur = ""
-        cur += line
-    yield cur
+    """Каждая часть сохраняет валидные цитаты и текстовые сущности."""
+    try:
+        chunks = list(html_chunks(text, MAX_LEN))
+    except ValueError:
+        # Ошибка разметки не должна останавливать доставку очереди.
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text or ""))
+        chunks = list(html_chunks(html.escape(plain), MAX_LEN))
+    yield from chunks
 
 
 class Notifier:
@@ -180,3 +175,4 @@ class Notifier:
                     # токен неверный / пользователь не нажал /start у бота: пауза, чтобы не долбить API
                     self._blocked_until = time.monotonic() + 300
             await asyncio.sleep(1.1)
+

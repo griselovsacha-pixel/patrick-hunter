@@ -48,7 +48,7 @@ def format_card(label: str, action: str, error: str = None) -> str:
     if error:
         out.append(f"<blockquote>❌ <b>Ошибка:</b> {_esc(str(error)[:600])}</blockquote>")
     out.append(f"👤 <i>{html.escape(label)}</i>  🕐 <i>{_now_str()}</i>")
-    return "\n".join(out)
+    return "\n\n".join(out)
 
 
 def _now_str() -> str:
@@ -179,3 +179,4 @@ class TgLogger:
         """Закреплённое сообщение о достижении звёздной вехи."""
         text = f"🌟 Накоплено {stars:.2f}⭐ — можно выводить!"
         await self.log(text, pin=True)
+

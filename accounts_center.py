@@ -40,6 +40,7 @@ API_HASH = os.getenv("TELEGRAM_API_HASH", "7ca69453a014d6a87d67afe4d9df8284")
 DSN = (os.getenv("DATABASE_URL") or "").strip()
 import gemini_router
 import center_notify
+import log_layout
 import activity
 import spamfix
 import html as _html
@@ -118,7 +119,7 @@ MON: dict = {}                 # id -> состояние монитора (в �
 _ALOCKS: dict = {}             # id -> asyncio.Lock: одно подключение к аккаунту за раз (монитор / задачи / ручные действия)
 _last = {"digest": "", "heartbeat": 0.0, "cycle": 0.0, "cycle_info": ""}
 STATUS_RU = {"new": "новый", "warming": "прогрев", "ready": "прогрет", "working": "в воронке", "banned": "бан", "dead": "сессия мертва"}
-LV = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "crit": "🚨", "plan": "🗓", "comment": "💬", "done": "🎉", "start": "▶️", "stop": "⏸"}
+LV = {"ok": "✅", "info": "ℹ️", "warn": "⚠️", "crit": "🚨", "plan": "📅", "comment": "💬", "done": "🎉", "start": "▶️", "stop": "🛑"}
 
 TABLES = ("center_accounts", "center_logs", "center_tasks", "center_settings")
 DDL = """
@@ -183,15 +184,10 @@ def bot_no(a):
     return FUNNEL_BASE + a["id"]
 
 def acc_card(a):
-    """Краткая карточка аккаунта для сообщений (без прокси-паролей и сессий)."""
-    name = " ".join(x for x in (a["first_name"], a["last_name"]) if x) or a["label"] or f"#{a['id']}"
-    d = day_index(a)
-    px = "выкл (IP сервера)" if not a["proxy_on"] else {"ok": f"ok{(' ' + str(a['proxy_ms']) + ' мс') if a['proxy_ms'] else ''}", "dead": "НЕ РАБОТАЕТ"}.get(a["proxy_status"], a["proxy_status"] or "?")
-    sp = {"free": "чист", "limited": "СПАМБЛОК"}.get(a["spam_status"], "не проверен")
-    return (f"👤 {esc(name)}" + (f" · @{esc(a['username'])}" if a["username"] else "") + f" · ID {a['tg_id'] or '—'}\n"
-            f"📱 {('+' + esc(a['phone'])) if a['phone'] else '—'} · 2FA: {'есть' if a['has_2fa'] else 'нет' if a['has_2fa'] is not None else '?'}\n"
-            f"📊 {STATUS_RU.get(a['status'], a['status'])}" + (f" · день {d}" if d and a["status"] == "warming" else "") + (f" · бот №{bot_no(a)}" if a["status"] == "working" else "") + "\n"
-            f"🌐 прокси: {esc(px)} · спамблок: {sp}")
+    """Подпись события; полные реквизиты остаются в админке аккаунта."""
+    return log_layout.account_footer(dict(a), STATUS_RU.get(a['status'], a['status']),
+        number=bot_no(a) if a['status'] == 'working' else None,
+        day=day_index(a) if a['status'] == 'warming' else None)
 
 async def event(aid, text, level="info", key=None, ttl=0, card=True, cfgkey=None, silent=False):
     """Событие: лог сервера + (если включено) сообщение в Telegram. text — HTML (динамику оборачивать в esc())."""
@@ -200,15 +196,17 @@ async def event(aid, text, level="info", key=None, ttl=0, card=True, cfgkey=None
         if not cfg["enabled"] or (cfgkey and not cfg.get(cfgkey, True)):
             logger.info("[event/off] #%s %s", aid, text.replace("\n", " | ")[:200]); return
         a = await pool.fetchrow("select * from center_accounts where id=$1", aid) if aid else None
-        head = f"{LV.get(level, 'ℹ️')} <b>{esc(a['label'] or a['first_name'] or ('#' + str(a['id']))) if a else 'Центр аккаунтов'}</b>\n"
-        msg = head + text + (("\n\n" + acc_card(a)) if (card and a) else "")
+        title = (a['label'] or a['first_name'] or ('#' + str(a['id']))) if a else 'Центр аккаунтов'
+        msg = log_layout.event_card(title, text, LV.get(level, 'ℹ️'),
+                                    acc_card(a) if (card and a) else '')
         notifier.send(msg, key=(f"{aid}:{key}" if key else None), ttl=ttl, silent=silent or level in ("info", "ok", "plan"))
     except Exception as e:
         logger.warning("event: %r", e)
 
 def say(text, level="info", key=None, ttl=0):
     """Системное событие без привязки к аккаунту (синхронно, без БД)."""
-    notifier.send(f"{LV.get(level, 'ℹ️')} <b>Центр аккаунтов</b>\n{text}", key=key, ttl=ttl, silent=level in ("info", "ok"))
+    notifier.send(log_layout.event_card('Центр аккаунтов', text, LV.get(level, 'ℹ️')),
+                  key=key, ttl=ttl, silent=level in ("info", "ok"))
 
 
 # ───────────── утилиты ─────────────
@@ -1268,33 +1266,31 @@ async def summary_text(compact=False):
         and (ts at time zone 'Europe/Kyiv')::date=(now() at time zone 'Europe/Kyiv')::date group by 1""")}
     by = {}
     for t in tasks: by.setdefault(t["account_id"], []).append(t)
-    out, bad = [], 0
+    entries = []
     for a in rows:
         ts = by.get(a["id"], []); ses = [t for t in ts if t["kind"] == "session"]
         done = sum(1 for t in ses if t["status"] == "done"); fail = sum(1 for t in ts if t["status"] == "failed")
         issues = []
-        if a["status"] == "dead": issues.append("СЕССИЯ МЕРТВА")
+        if a["status"] == "dead": issues.append("сессия недействительна")
         if a["proxy_on"] and a["proxy_status"] == "dead": issues.append("прокси не работает")
         if a["spam_status"] == "limited": issues.append("спамблок")
-        if (a["wstate"] or {}).get("wait_until", 0) > time.time(): issues.append("flood")
-        bad += bool(issues)
+        if (a["wstate"] or {}).get("wait_until", 0) > time.time(): issues.append("ожидание FloodWait")
         name = a["label"] or a["first_name"] or f"#{a['id']}"
-        line = f"• <b>{esc(name)}</b> [{STATUS_RU.get(a['status'], a['status'])}" + (f", день {day_index(a)}" if a["status"] == "warming" else "") + "]"
-        if not compact: line += f": сессий {done}/{len(ses)}, комментариев {com.get(a['id'], 0)}, ошибок {fail}"
-        if issues: line += " — ⚠️ " + ", ".join(issues)
-        out.append(line)
-    head = f"Аккаунтов: {len(rows)}, с проблемами: {bad}"
-    return head + "\n" + "\n".join(out) if out else "Аккаунтов нет."
+        state = STATUS_RU.get(a['status'], a['status'])
+        if a['status'] == 'warming': state += f" · день {day_index(a)}"
+        entries.append(dict(name=name, state=state, issues=issues, done=done, total=len(ses),
+                            comments=com.get(a['id'], 0), failed=fail))
+    return log_layout.digest(entries, compact=compact)
 
 async def periodic_reports(cfg):
     now = kyiv_now()
     if cfg["digest"] and now.hour == cfg["digest_hour"] and _last["digest"] != str(now.date()):
         _last["digest"] = str(now.date())
-        notifier.send("📋 <b>Итоги дня</b>\n" + await summary_text(), key="digest", ttl=3600, silent=True)
+        notifier.send("📊 <b>Итоги дня</b>\n\n" + await summary_text(), key="digest", ttl=3600, silent=True)
     hb = cfg["heartbeat_min"]
     if hb and time.time() - _last["heartbeat"] > hb * 60:
         _last["heartbeat"] = time.time()
-        notifier.send("💓 <b>Центр жив</b>\n" + await summary_text(compact=True), silent=True)
+        notifier.send("🤖 <b>Центр работает</b>\n\n" + await summary_text(compact=True), silent=True)
 
 async def monitor_loop():
     await asyncio.sleep(45)
@@ -1326,13 +1322,13 @@ async def start():
     notifier.start(); _monitor = asyncio.create_task(monitor_loop())
     n = await pool.fetchval("select count(*) from center_accounts")
     if not notifier.configured(): logger.warning("Уведомления в Telegram выключены: нет CENTER_NOTIFY_BOT_TOKEN (события только в логах)")
-    say(f"🟢 Центр запущен. Аккаунтов: {n}. Монитор: раз в {(await notify_cfg())['monitor_interval_min']} мин.", "ok", key="start", ttl=120)
+    say(f"<b>Запущен</b>\nАккаунтов: {n}\nПроверка состояния: каждые {(await notify_cfg())['monitor_interval_min']} мин.", "ok", key="start", ttl=120)
     logger.info("Центр аккаунтов запущен")
     return True
 
 async def stop():
     global pool, _runner, _monitor
-    say("🔴 Центр остановлен (перезапуск или деплой).", "stop")
+    say("<b>Остановлен</b>\nПерезапуск или обновление сервиса.", "stop")
     if _runner: _runner.cancel()
     if _monitor: _monitor.cancel()
     try: await notifier.stop()
@@ -1699,3 +1695,4 @@ def setup(app, check_auth):
     add("/{aid:int}/check-username", h_check_username, "POST"); add("/{aid:int}/warmup/{act}", h_warm, "POST")
     app.include_router(R)
     app.add_api_route("/accounts", h_page, methods=["GET"], include_in_schema=False)
+
