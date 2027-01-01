@@ -718,16 +718,24 @@ function showContent() {
     $("content").classList.remove("hidden");
 }
 
-async function loadDashboard() {
-    hideError();
-    $("refresh-btn").classList.add("loading");
+let dashboardLoadPending = false;
 
-    if (!dashboardData) {
-        $("loading").classList.remove("hidden");
-        $("content").classList.add("hidden");
-    }
+function refreshVisibleDashboard() {
+    if (!document.hidden) void loadDashboard();
+}
+
+async function loadDashboard() {
+    if (dashboardLoadPending) return;
+    dashboardLoadPending = true;
 
     try {
+        hideError();
+        $("refresh-btn").classList.add("loading");
+
+        if (!dashboardData) {
+            $("loading").classList.remove("hidden");
+            $("content").classList.add("hidden");
+        }
         const response = await fetch(
             "/api/admin/overview",
             {
@@ -774,6 +782,8 @@ async function loadDashboard() {
             error.message ||
             "Не удалось загрузить статистику."
         );
+    } finally {
+        dashboardLoadPending = false;
     }
 }
 
@@ -2643,12 +2653,9 @@ document.addEventListener(
             loadDashboard
         );
 
-        loadDashboard();
+        refreshVisibleDashboard();
 
-        setInterval(
-            loadDashboard,
-            60000
-        );
+        document.addEventListener("visibilitychange", refreshVisibleDashboard);
     }
 );
 
