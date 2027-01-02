@@ -23,6 +23,7 @@ import time
 import aiohttp
 
 from memguard import rss_mb
+from cluster import NODE_NAME, CLUSTER_TOKEN
 from supabase_db import supabase_headers
 
 logger = logging.getLogger(__name__)
@@ -106,10 +107,13 @@ class ResourceSampler:
                 return body
 
     async def _persist(self, s):
-        await self._rest("POST", "/rest/v1/resource_samples", json={
+        row = {
             "ts": s["ts"], "rss_mb": s["rss"], "cpu_pct": s["cpu"],
             "accounts": s["accounts"], "tasks": s["tasks"], "boot": s["boot"],
-        })
+        }
+        if CLUSTER_TOKEN:        # кластер: замеры разных сервисов различаем по ноде (колонка node создаётся миграцией)
+            row["node"] = NODE_NAME
+        await self._rest("POST", "/rest/v1/resource_samples", json=row)
 
     async def _cleanup(self):
         cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=KEEP_DAYS)).isoformat()
@@ -119,9 +123,11 @@ class ResourceSampler:
         """После рестарта подтянуть последние сутки из БД (для графика и расчёта)."""
         try:
             since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=24)).isoformat()
-            body = await self._rest("GET", "/rest/v1/resource_samples", params={
-                "select": "ts,rss_mb,cpu_pct,accounts,tasks,boot", "ts": f"gte.{since}",
-                "order": "ts.asc", "limit": "2000"})
+            params = {"select": "ts,rss_mb,cpu_pct,accounts,tasks,boot", "ts": f"gte.{since}",
+                      "order": "ts.asc", "limit": "2000"}
+            if CLUSTER_TOKEN:    # только замеры ЭТОГО сервиса (старые записи без node — у сервиса «main»)
+                params["or"] = f"(node.eq.{NODE_NAME},node.is.null)" if NODE_NAME == "main" else f"(node.eq.{NODE_NAME})"
+            body = await self._rest("GET", "/rest/v1/resource_samples", params=params)
             import json
             rows = json.loads(body or "[]")
         except Exception as e:

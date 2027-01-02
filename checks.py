@@ -40,6 +40,8 @@ from config import (
 )
 from utils import BoundedSet, find_button, human_delay, parse_tme_target
 from antiban import TooManyFloodWaitsError
+from cluster import CHECK_CLAIM
+from hub import ONE_PER_CHECK
 from core import utcnow
 
 logger = logging.getLogger(__name__)
@@ -214,6 +216,19 @@ class CheckHunter:
         prot = self.core.protection
         max_attempts = prot.check_attempts(CHECK_MAX_ATTEMPTS) if prot is not None else CHECK_MAX_ATTEMPTS
         try:
+            if CHECK_CLAIM and ONE_PER_CHECK:
+                # кластер из нескольких сервисов: чек берёт один аккаунт на ВСЕ ноды (общий захват в БД).
+                # БД недоступна (None) — лучше забрать чек дважды, чем пропустить.
+                try:
+                    won = await asyncio.wait_for(self.db.claim_global(f"chk:{bot}:{payload}"), 3)
+                except Exception:
+                    won = None
+                if won is False:
+                    logger.info("[%s] чек @%s уже забирает аккаунт другого сервиса — пропускаю", self.label, bot)
+                    self.done.add(key)
+                    if self.hub is not None:
+                        self.hub.finish_check(self.label, key, final=True)
+                    return
             for attempt in range(1, max_attempts + 1):
                 try:
                     outcome, reply_text = await asyncio.wait_for(self._try_claim(bot, payload), 40)

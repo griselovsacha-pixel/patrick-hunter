@@ -1092,3 +1092,12 @@ a.kn-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .sp-step{font-size:12px;padding:3px 0;color:var(--dim)}
 .sp-auto{display:flex;gap:8px;align-items:center;margin:8px 0}
 .sp-auto-text{font-size:12px;color:var(--dim)}
+
+/* метка сервиса (кластер из нескольких Render-сервисов) */
+.node-tag { display: inline-block; margin-left: 6px; padding: 1px 7px; border-radius: 999px; font-family: var(--mono);
+    font-size: 10px; font-weight: 600; letter-spacing: .02em; vertical-align: middle; color: var(--muted);
+    border: 1px solid var(--line, rgba(128,128,128,.35)); background: rgba(128,128,128,.10); }
+
+.sg-hint { flex: 1 1 100%; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.sg-check { flex: 1 1 100%; display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--muted); }
+.sg-check input { flex: 0 0 auto; margin-top: 3px; }

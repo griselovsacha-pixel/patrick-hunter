@@ -14,7 +14,6 @@ CHANNEL_SOURCE = 'patrickstarsfarm'
 
 # Группа, куда бот шлёт ВСЕ логи (время / действие / ошибка) и куда закрепляет
 # сообщения о достижении звёздных вех и об ошибках.
-LOG_GROUP_INVITE = 'https://t.me/+8s4mIhpGhO80MGIy'
 
 # Личная реф. ссылка аккаунта ставится в описание профиля (ежедневный бонус). По умолчанию она
 # строится САМА из Telegram ID аккаунта: https://t.me/patrickstarsrobot?start=<ID> (см. bio_manager.py).
@@ -260,9 +259,10 @@ def load_account_sessions():
             print(f"ℹ️ TELEGRAM_SESSION подхвачена как «Аккаунт {free}» "
                   f"(лучше переименуй переменную в TELEGRAM_SESSION_{free})")
 
-    for n in range(1, 4):
-        if n not in slots:
-            print(f"⚠️ Аккаунт {n}: TELEGRAM_SESSION_{n} не задан — пропущен")
+    if (os.getenv("NODE_ROLE") or "").strip().lower() != "worker":   # на воркере кластера слоты 1..5 заняты панелью
+        for n in range(1, 4):
+            if n not in slots:
+                print(f"⚠️ Аккаунт {n}: TELEGRAM_SESSION_{n} не задан — пропущен")
     return [(f"Аккаунт {n}", slots[n]) for n in sorted(slots)]
 
 

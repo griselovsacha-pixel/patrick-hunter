@@ -493,8 +493,19 @@
                     <div class="kn-toolbar">
                         <button class="kn-chip active" data-sgm="phone">По номеру</button>
                         <button class="kn-chip" data-sgm="qr">По QR-коду</button>
+                        <button class="kn-chip" data-sgm="tdata">Из tdata</button>
                     </div>
-                    <div class="sg-form">
+                    <div id="sg-tdata-form" class="sg-form" style="display:none">
+                        <div class="sg-hint">Запакуйте папку <b>tdata</b> аккаунта в .zip и загрузите. Сервер выдаст строку сессии для
+                            <code>TELEGRAM_SESSION_N</code>. Архив и строка нигде не сохраняются. Если у аккаунта включён облачный пароль — введите его.</div>
+                        <input id="sg-tdata-file" type="file" accept=".zip,application/zip" class="kn-search">
+                        <input id="sg-2fa" type="password" class="kn-search" placeholder="Облачный пароль (2FA), если есть" autocomplete="off">
+                        <input id="sg-passcode" type="password" class="kn-search" placeholder="Код-пароль Telegram Desktop, если стоял" autocomplete="off">
+                        <input id="sg-proxy" class="kn-search" placeholder="Прокси (необязательно): socks5://логин:пароль@хост:порт" autocomplete="off">
+                        <label class="sg-check"><input id="sg-current" type="checkbox"> Взять ключ из tdata как есть (без новой авторизации; tdata после этого использовать нельзя)</label>
+                        <button id="sg-tdata-go" class="kn-btn kn-primary">Получить строку из tdata</button>
+                    </div>
+                    <div id="sg-main-form" class="sg-form">
                         <input id="sg-api-id" class="kn-search" placeholder="api_id" autocomplete="off" inputmode="numeric">
                         <input id="sg-api-hash" class="kn-search" placeholder="api_hash" autocomplete="off">
                         <input id="sg-phone" class="kn-search" placeholder="Номер: +380..." autocomplete="off">
@@ -517,6 +528,7 @@
                             <h2>Ресурсы</h2>
                             <span>Замер памяти и CPU и расчёт, сколько аккаунтов потянет сервис</span>
                         </div>
+                        <select id="res-node" class="kn-search kn-select hidden" title="Сервис (регион), чьи ресурсы показать"></select>
                         <select id="res-hours" class="kn-search kn-select">
                             <option value="6">6 ч</option>
                             <option value="24" selected>24 ч</option>

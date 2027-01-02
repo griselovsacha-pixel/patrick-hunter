@@ -1,6 +1,7 @@
 """Patrick Hunter FastAPI entrypoint + admin analytics API."""
 import os
 import sys
+import time
 import random
 import asyncio
 import logging
@@ -27,6 +28,8 @@ from supabase_db import supabase_headers
 import db_migrate
 import accounts_center
 import admin_accounts
+import cluster
+import tg_logger
 from resources import ResourceSampler
 
 logging.basicConfig(
@@ -254,10 +257,14 @@ async def lifespan(app: FastAPI):
     # Центр аккаунтов (свои таблицы center_*). Его сбой не должен мешать боту.
     accounts_center.CLIENT_PROVIDER = _center_client
     accounts_center.FUNNEL_STATUS = _funnel_status
-    try:
-        await asyncio.wait_for(accounts_center.start(), timeout=60)
-    except Exception as e:
-        logger.error("Центр аккаунтов: не запущен: %s", e)
+    if cluster.CENTER_ENABLED:
+        try:
+            await asyncio.wait_for(accounts_center.start(), timeout=60)
+        except Exception as e:
+            logger.error("Центр аккаунтов: не запущен: %s", e)
+    else:
+        logger.info("🌐 Нода «%s» (%s): центр аккаунтов и воронка выключены — ими занимается панель",
+                    cluster.NODE_NAME, cluster.NODE_ROLE)
 
     if not sessions:
         logger.warning("⚠️ Telegram sessions в переменных не найдены (аккаунты воронки подхватятся из центра)")
@@ -274,9 +281,14 @@ async def lifespan(app: FastAPI):
     for acc in accounts:
         acc._run_task = asyncio.create_task(run_account(acc))
         _background_tasks.append(acc._run_task)      # как раньше: отменяется при остановке
+    tg_logger.start_digest()          # сводка логов раз в N часов + мгновенные ошибки — через бота логов
     _background_tasks.append(asyncio.create_task(keep_alive_cycle()))
     _background_tasks.append(asyncio.create_task(memory_guard_cycle()))
-    _background_tasks.append(asyncio.create_task(funnel_sync_loop()))
+    if cluster.CENTER_ENABLED:
+        _background_tasks.append(asyncio.create_task(funnel_sync_loop()))
+    if cluster.active():
+        logger.info("🌐 Кластер: нода «%s», воркеры: %s", cluster.NODE_NAME, ", ".join(p.name for p in cluster.PEERS))
+        _background_tasks.append(asyncio.create_task(cluster.refresh_loop()))
 
     yield
 
@@ -288,10 +300,13 @@ async def lifespan(app: FastAPI):
             await acc.stop()
         except Exception as e:
             logger.warning("Ошибка остановки %s: %s", acc.label, e)
-    try:
-        await accounts_center.stop()
-    except Exception:
-        pass
+    if cluster.CENTER_ENABLED:
+        try:
+            await accounts_center.stop()
+        except Exception:
+            pass
+    await tg_logger.stop_digest()      # отправляем остаток сводки перед остановкой
+    await cluster.close()
 
 
 app = FastAPI(lifespan=lifespan)
@@ -306,6 +321,8 @@ async def health():
         "ready": [acc.label for acc in accounts if acc.ready],
         "center": accounts_center.ready(),
         "rss_mb": round(rss_mb()),
+        "node": cluster.NODE_NAME,
+        "role": cluster.NODE_ROLE,
     }
 
 
@@ -322,6 +339,15 @@ ADMIN_PASSWORD = os.getenv(
 def check_admin_auth(
     authorization: str | None,
 ):
+    # Вызов от соседнего сервиса кластера (панель -> воркер): общий секрет CLUSTER_TOKEN
+    if (
+        cluster.CLUSTER_TOKEN
+        and authorization
+        and authorization.startswith("Bearer ")
+        and hmac.compare_digest(authorization[7:].strip().encode("utf-8"), cluster.CLUSTER_TOKEN.encode("utf-8"))
+    ):
+        return
+
     if not ADMIN_PASSWORD:
         raise HTTPException(
             status_code=503,
@@ -461,6 +487,50 @@ async def supabase_get(
 
 
 admin_accounts.register(app, lambda: accounts, check_admin_auth, supabase_get, _center_meta)  # карточки аккаунтов в админке
+
+# Кластер: команды по аккаунтам воркеров пересылаются воркеру, списки склеиваются (см. cluster.py).
+# Без CLUSTER_PEERS прослойка ничего не делает.
+app.add_middleware(cluster.ClusterMiddleware, check_auth=check_admin_auth, local_accounts=lambda: accounts)
+
+_BOOT_TS = time.time()
+
+
+async def _local_info() -> dict:
+    """Что эта нода отдаёт панели: свои аккаунты и их состояние."""
+    accs = []
+    for a in accounts:
+        try:
+            px = await _proxy_public(a)
+        except Exception:
+            px = None
+        try:
+            connected = bool(a.client.is_connected())
+        except Exception:
+            connected = False
+        accs.append({"account": _acc_number(a), "label": a.label, "ready": bool(a.ready),
+                     "connected": connected, "dead": a.dead, "proxy": px})
+    return {
+        "node": cluster.NODE_NAME, "role": cluster.NODE_ROLE, "region": cluster.NODE_REGION,
+        "rss_mb": round(rss_mb()), "uptime_sec": int(time.time() - _BOOT_TS),
+        "crawler": any(getattr(a, "crawler", None) for a in accounts),
+        "accounts": accs,
+    }
+
+
+@app.get("/api/admin/node-info")
+async def admin_node_info(authorization: str | None = Header(default=None)):
+    """Для панели кластера: какие аккаунты работают на этой ноде и в каком они состоянии."""
+    check_admin_auth(authorization)
+    return await _local_info()
+
+
+@app.get("/api/admin/nodes")
+async def admin_nodes(authorization: str | None = Header(default=None)):
+    """Сервисы кластера (этот + воркеры) для админки."""
+    check_admin_auth(authorization)
+    if cluster.active():
+        await cluster.refresh_all()
+    return {"this": cluster.NODE_NAME, "nodes": cluster.nodes_status(await _local_info())}
 
 
 @app.get("/api/admin/account-activity")
@@ -1154,6 +1224,25 @@ async def admin_session_status(sid: str, authorization: str | None = Header(defa
     return sg.status(sid)
 
 
+@app.post("/api/admin/session/tdata")
+async def admin_session_tdata(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_twofa: str | None = Header(default=None),
+    x_passcode: str | None = Header(default=None),
+    x_proxy: str | None = Header(default=None),
+    x_mode: str | None = Header(default=None),
+):
+    """Тело запроса — zip с папкой tdata. Секреты идут в заголовках (URL-кодированные), а не в адресе,
+    чтобы не попасть в access-логи."""
+    check_admin_auth(authorization)
+    import session_gen as sg
+    from urllib.parse import unquote
+    blob = await request.body()
+    return await _sg_wrap(sg.from_tdata(
+        blob, unquote(x_twofa or ""), unquote(x_passcode or ""), unquote(x_proxy or ""), (x_mode or "") == "current"))
+
+
 @app.post("/api/admin/session/cancel")
 async def admin_session_cancel(sid: str, authorization: str | None = Header(default=None)):
     check_admin_auth(authorization)
@@ -1360,6 +1449,7 @@ async def admin_overview(
     runtime_status = {}
     proxy_status = {}
     dead_status = {}
+    remote_rt = await cluster.remote_runtime() if cluster.active() else {}
 
     for acc in accounts:
         try:
@@ -1394,6 +1484,16 @@ async def admin_overview(
                 runtime_status[number]
             )
             row["runtime_connected"] = True
+            row["node"] = cluster.NODE_NAME
+        elif number in remote_rt:
+            # аккаунт работает на другом сервисе кластера — состояние берём у него
+            rt = remote_rt[number]
+            row["proxy"] = rt.get("proxy")
+            row["dead"] = rt.get("dead")
+            row["connected"] = bool(rt.get("connected"))
+            row["runtime_connected"] = bool(rt.get("online"))
+            row["node"] = rt.get("node")
+            row["node_online"] = bool(rt.get("online"))
         else:
             row["connected"] = False
             row["runtime_connected"] = False

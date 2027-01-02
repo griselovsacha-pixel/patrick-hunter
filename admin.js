@@ -1434,7 +1434,7 @@ async function loadControl(force) {
         if (!r.ok) throw new Error("HTTP " + r.status);
         const data = await r.json();
         ctlData = data;
-        $("ctl-status").textContent = (data.accounts || []).length ? "" : "Аккаунты ещё не запущены.";
+        $("ctl-status").textContent = clusterWarn(data) || ((data.accounts || []).length ? "" : "Аккаунты ещё не запущены.");
 
         // не перерисовываем, если ничего не изменилось (иначе лагает и сбивает ввод)
         const sig = JSON.stringify(data) + "|" + Math.floor(Date.now() / 60000) + "|" +
@@ -1505,6 +1505,25 @@ function accNick(n) {
 function accFullName(n) {
     const i = accInfo[n];
     return i ? [i.first_name, i.last_name].filter(Boolean).join(" ") : "";
+}
+
+/* ---- кластер: несколько сервисов Render под одной админкой ---- */
+function nodeNames() {
+    const s = new Set();
+    ((dashboardData && dashboardData.accounts) || []).forEach(a => a.node && s.add(a.node));
+    ((ctlData && ctlData.accounts) || []).forEach(a => a.node && s.add(a.node));
+    return s;
+}
+
+// метка сервиса показывается, только если сервисов больше одного
+function nodeTag(node) {
+    return node && nodeNames().size > 1 ? `<span class="node-tag">${escapeHtml(node)}</span>` : "";
+}
+
+function clusterWarn(d) {
+    const e = (d && d.cluster_errors) || [];
+    return e.length ? "⚠ Сервис недоступен: " + e.map(x => `«${x.node}» (${x.error})`).join("; ") +
+        ". Его аккаунты могут не отображаться." : "";
 }
 
 function avatarHtml(n, name, size) {
@@ -1643,7 +1662,7 @@ function renderAccountsTable() {
             <div class="mini-top">
                 ${avatarHtml(n, name, 44)}
                 <div class="mini-id">
-                    <b>${escapeHtml(name)}</b>
+                    <b>${escapeHtml(name)} ${nodeTag(account.node)}</b>
                     <span>${escapeHtml(sub || "данные появятся после запуска")}</span>
                 </div>
                 ${statusPill(st)}
@@ -1709,6 +1728,7 @@ function renderControl() {
         return `<button class="acc-chip ${a.account === ctlSel ? "active" : ""} ${a.dead ? "dead" : ""}" data-sel="${a.account}">
             ${avatarHtml(a.account, name, 28)}
             <span><b>${escapeHtml(name)}</b><em>${escapeHtml(nick || st.text)}</em></span>
+            ${nodeTag(a.node)}
             <i class="sdot ${st.dot}"></i>
         </button>`;
     }).join("") + hiddenToggleHtml(hiddenCount);
@@ -1826,7 +1846,7 @@ function accountCard(a, titles) {
         <div class="acc-head">
             ${avatarHtml(n, a.label, 72)}
             <div class="acc-title">
-                <h2>${escapeHtml(a.label)}</h2>
+                <h2>${escapeHtml(a.label)} ${nodeTag(a.node)}</h2>
                 <div class="acc-sub">
                     ${full ? `<span><b>${escapeHtml(full)}</b></span>` : ""}
                     ${nick ? `<span>${escapeHtml(nick)}</span>` : `<span>ник не задан</span>`}
@@ -2549,7 +2569,10 @@ async function runJob(btn) {
 async function loadResources() {
     const hours = $("res-hours").value;
     try {
-        const r = await fetch("/api/admin/resources?hours=" + hours, { credentials: "same-origin", cache: "no-store" });
+        const nodeSel = $("res-node");
+        const node = nodeSel && !nodeSel.classList.contains("hidden") ? nodeSel.value : "";
+        const r = await fetch("/api/admin/resources?hours=" + hours + (node ? "&node=" + encodeURIComponent(node) : ""),
+            { credentials: "same-origin", cache: "no-store" });
         if (!r.ok) throw new Error("HTTP " + r.status);
         const d = await r.json();
         const a = d.analysis;
@@ -2630,7 +2653,26 @@ async function knCrawl() {
     }
 }
 
+async function setupResourceNodes() {
+    // выбор сервиса в «Ресурсах» появляется, только если подключены воркеры
+    const sel = $("res-node");
+    if (!sel) return;
+    try {
+        const r = await fetch("/api/admin/nodes", { credentials: "same-origin", cache: "no-store" });
+        if (!r.ok) return;
+        const d = await r.json();
+        if ((d.nodes || []).length < 2) return;
+        sel.innerHTML = d.nodes.map(n =>
+            `<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)}${n.region ? " · " + escapeHtml(n.region) : ""}` +
+            `${n.online ? "" : " (недоступен)"}</option>`).join("");
+        sel.value = d.this;
+        sel.classList.remove("hidden");
+        sel.onchange = loadResources;
+    } catch (_) {}
+}
+
 function setupKnowledge() {
+    setupResourceNodes();
     $("res-hours").onchange = loadResources;
     $("kn-crawl").onclick = knCrawl;
     $("kn-reload").onclick = loadKnowledge;
@@ -2908,8 +2950,42 @@ async function sgStart() {
     }
 }
 
+async function sgTdata() {
+    const f = $("sg-tdata-file").files[0];
+    sgReset();
+    if (!f) { $("sg-status").textContent = "Выберите .zip с папкой tdata"; return; }
+    $("sg-status").textContent = "Читаю tdata и создаю сессию… (до пары минут)";
+    $("sg-tdata-go").disabled = true;
+    try {
+        const r = await fetch("/api/admin/session/tdata", {
+            method: "POST", credentials: "same-origin", cache: "no-store",
+            headers: {
+                "Content-Type": "application/octet-stream",
+                "X-Twofa": encodeURIComponent($("sg-2fa").value),
+                "X-Passcode": encodeURIComponent($("sg-passcode").value),
+                "X-Proxy": encodeURIComponent($("sg-proxy").value.trim()),
+                "X-Mode": $("sg-current").checked ? "current" : "new",
+            },
+            body: f,
+        });
+        let j = {}; try { j = await r.json(); } catch (_) {}
+        if (!r.ok) throw new Error(j.detail || ("HTTP " + r.status));
+        $("sg-session").value = j.session; $("sg-result").style.display = "block";
+        const a = j.account || {};
+        $("sg-status").textContent = `Готово: ${a.name || ""} ${a.username ? "@" + a.username : ""} (id ${a.id}). ` +
+            (j.new_authorization ? "Создана новая авторизация — в «Устройствах» аккаунта появилась ещё одна сессия. " : "") +
+            "Скопируйте строку: на сервере она не хранится.";
+        $("sg-2fa").value = ""; $("sg-passcode").value = "";
+    } catch (e) {
+        $("sg-status").textContent = "Ошибка: " + e.message;
+    } finally {
+        $("sg-tdata-go").disabled = false;
+    }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
     $("sg-start").onclick = sgStart;
+    $("sg-tdata-go").onclick = sgTdata;
     $("sg-copy").onclick = async () => {
         try { await navigator.clipboard.writeText($("sg-session").value); $("sg-status").textContent = "Скопировано"; }
         catch (_) { $("sg-session").select(); }
@@ -2917,6 +2993,8 @@ document.addEventListener("DOMContentLoaded", () => {
     document.querySelectorAll("button[data-sgm]").forEach(b => b.onclick = () => {
         sgMode = b.dataset.sgm;
         document.querySelectorAll("button[data-sgm]").forEach(x => x.classList.toggle("active", x === b));
+        $("sg-tdata-form").style.display = sgMode === "tdata" ? "" : "none";
+        $("sg-main-form").style.display = sgMode === "tdata" ? "none" : "";
         $("sg-phone").style.display = sgMode === "phone" ? "" : "none";
         $("sg-start").textContent = sgMode === "phone" ? "Отправить код" : "Показать QR";
         if (sgSid) fetch("/api/admin/session/cancel?sid=" + encodeURIComponent(sgSid), { method: "POST", credentials: "same-origin" });

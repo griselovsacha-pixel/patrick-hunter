@@ -88,6 +88,7 @@ TABLES = {
         ("accounts", "integer"),
         ("tasks", "integer"),
         ("boot", "bigint"),
+        ("node", "text"),          # какой сервис кластера снял замер (NODE_NAME)
     ],
     "withdrawals": [
         ("account_number", "integer not null"),

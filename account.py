@@ -47,6 +47,7 @@ from knowledge import Knowledge
 from scheduler import JobScheduler
 from protection import AccountProtection
 from bot_crawler import Crawler
+from cluster import CRAWLER_ENABLED
 from telethon import events
 
 logger = logging.getLogger(__name__)
@@ -145,7 +146,7 @@ class PatrickAccount:
         self.knowledge = Knowledge(self.db, label)
         self.core.knowledge = self.knowledge
         # Обход кнопок бота — только на первом аккаунте (второй не нужен)
-        self.crawler = Crawler(self.core, self.tg_logger, self.knowledge, label) if index == 0 else None
+        self.crawler = Crawler(self.core, self.tg_logger, self.knowledge, label) if (index == 0 and CRAWLER_ENABLED) else None
 
         # Расписание задач в БД (переживает рестарт) + ручной запуск из админки
         self.sched = JobScheduler(self.db, label, index)

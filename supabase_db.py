@@ -367,6 +367,38 @@ class SupabaseStore:
         )
         return bool(rows)
 
+    # ---------- общие для всех нод захваты (кластер) ----------
+    _claims_pruned = 0.0
+
+    async def claim_global(self, key: str):
+        """Атомарно занять общий ключ (например, чек) на весь кластер: строка job_schedule с account_number=0
+        создаётся INSERT ... ON CONFLICT DO NOTHING — из нескольких нод выигрывает одна.
+        -> True — ключ занят нами; False — уже занят другой нодой; None — БД недоступна (решает вызывающий)."""
+        if not self.enabled or not self.session:
+            return None
+        try:
+            rows = await self._request(
+                "POST", "/rest/v1/job_schedule",
+                params={"on_conflict": "account_number,job"},
+                payload={"account_number": 0, "job": str(key)[:200], "last_status": "ok", "last_message": self.label,
+                         "data": {"by": self.label, "ts": time.time()}},
+                extra_headers={"Prefer": "resolution=ignore-duplicates,return=representation"},
+            )
+            won = bool(rows)
+        except Exception as e:
+            logger.warning("[%s] общий захват %s: %s", self.label, key, str(e)[:150])
+            return None
+        if time.monotonic() - SupabaseStore._claims_pruned > 3600:      # старые захваты чистим раз в час
+            SupabaseStore._claims_pruned = time.monotonic()
+            try:
+                cutoff = datetime.fromtimestamp(time.time() - 3 * 86400, timezone.utc).isoformat()
+                await self._request("DELETE", "/rest/v1/job_schedule",
+                                    params={"account_number": "eq.0", "updated_at": f"lt.{cutoff}"},
+                                    extra_headers={"Prefer": "return=minimal"})
+            except Exception as e:
+                logger.debug("claims prune: %s", e)
+        return won
+
     async def job_cas(self, job, expect_boot, expect_seq, data) -> bool:
         """Условное обновление data строки job_schedule (compare-and-swap, одна атомарная операция в БД):
         запись меняется, только если в ней всё ещё boot/seq такие, какими мы их прочитали.
