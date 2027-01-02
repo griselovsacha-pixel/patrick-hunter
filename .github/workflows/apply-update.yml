@@ -1,12 +1,18 @@
 name: Apply update archive
 
-# Положи архив в updates/ (например updates/update.zip) и сделай push в main —
-# файлы распакуются в корень репозитория, изменения закоммитятся, архив удалится.
-# Render (или другой хостинг), подключённый к ветке, сам задеплоит новый коммит.
+# Закинь .zip с проектом в КОРЕНЬ репозитория или в папку updates/ (ветка main) — любым способом
+# (веб-интерфейс GitHub «Add file → Upload files», git push). Архив сам распакуется в корень репозитория,
+# изменения закоммитятся, архив удалится, а Render (подключённый к ветке) задеплоит новый коммит.
+#
+# Правила:
+#   * применяются только архивы, добавленные ЭТИМ пушем; старые забытые .zip просто удаляются (не применяются),
+#     чтобы старый код не затёр новый;
+#   * имена файлов могут содержать пробелы и скобки;
+#   * если в коде синтаксическая ошибка — ничего не коммитится, в Actions будет красная галочка.
 on:
   push:
     branches: [main]
-    paths: ["updates/*.zip"]
+    paths: ["*.zip", "updates/*.zip"]
   workflow_dispatch: {}
 
 permissions:
@@ -21,6 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
@@ -28,22 +36,47 @@ jobs:
 
       - name: Unpack archives
         id: unpack
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          shopt -s nullglob
-          files=(updates/*.zip)
-          if [ ${#files[@]} -eq 0 ]; then echo "found=0" >> "$GITHUB_OUTPUT"; echo "Нет архивов в updates/"; exit 0; fi
-          for z in $(printf '%s\n' "${files[@]}" | sort); do
+          set -euo pipefail
+          # все .zip в корне и в updates/ (с пробелами в именах тоже)
+          mapfile -t all < <(find . -maxdepth 2 -name '*.zip' -not -path './.git/*' | sed 's|^\./||' | sort)
+          if [ ${#all[@]} -eq 0 ]; then echo "found=0" >> "$GITHUB_OUTPUT"; echo "Нет архивов"; exit 0; fi
+
+          # какие из них добавлены этим пушем (при ручном запуске — все)
+          fresh=("${all[@]}")
+          if [ "$EVENT" = "push" ] && [[ ! "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            mapfile -t changed < <(git diff --name-only --diff-filter=AM "$BEFORE" "$GITHUB_SHA" -- '*.zip' | sort)
+            fresh=()
+            for c in "${changed[@]}"; do
+              for a in "${all[@]}"; do [ "$c" = "$a" ] && fresh+=("$a"); done
+            done
+          fi
+
+          for z in "${fresh[@]}"; do
+            if ! python3 -c 'import sys, zipfile; sys.exit(0 if zipfile.is_zipfile(sys.argv[1]) else 1)' "$z"; then
+              echo "::warning::$z — не zip-архив, пропущен"; continue
+            fi
             echo "::group::$z"
             python tools/apply_update.py "$z"
             echo "::endgroup::"
-            git rm -q --cached -f "$z" 2>/dev/null || true
-            rm -f "$z"
+          done
+
+          # убираем ВСЕ архивы из репозитория (применённые и забытые старые)
+          for z in "${all[@]}"; do
+            is_fresh=0; for f in "${fresh[@]}"; do [ "$f" = "$z" ] && is_fresh=1; done
+            [ "$is_fresh" = 0 ] && echo "::notice::старый архив $z удалён без применения"
+            git rm -q --cached -f -- "$z" 2>/dev/null || true
+            rm -f -- "$z"
           done
           echo "found=1" >> "$GITHUB_OUTPUT"
 
       - name: Check Python syntax
         if: steps.unpack.outputs.found == '1'
-        run: python -m compileall -q . -x '(\.git|\.github)' 
+        run: python -m compileall -q . -x '(\.git|\.github)'
 
       - name: Commit and push
         if: steps.unpack.outputs.found == '1'
