@@ -28,6 +28,9 @@ def _has_photo(me) -> bool:
     return bool(photo) and type(photo).__name__ != "UserProfilePhotoEmpty"
 
 
+_WD_CACHE: dict = {}
+
+
 def register(app, get_accounts, check_admin_auth, supabase_get, get_center_meta=None):
     """get_accounts — функция, возвращающая актуальный список аккаунтов (в main.py он пересоздаётся)."""
 
@@ -41,8 +44,15 @@ def register(app, get_accounts, check_admin_auth, supabase_get, get_center_meta=
         # Сколько звёзд выведено с каждого аккаунта (успешные выводы из таблицы withdrawals)
         withdrawn: dict = {}
         try:
-            rows = await supabase_get("withdrawals", {
-                "select": "account_number,stars,status", "status": "eq.success", "limit": "5000"})
+            nums = sorted({_number(x) for x in get_accounts()})
+            ck = tuple(nums); hit = _WD_CACHE.get(ck)
+            if hit and time.time() - hit[0] < 120:          # выводы меняются редко, а панель опрашивает каждые 15 с
+                rows = hit[1]
+            else:
+                q = {"select": "account_number,stars", "status": "eq.success", "limit": "5000"}
+                if nums: q["account_number"] = "in.(" + ",".join(str(n) for n in nums) + ")"   # только свои аккаунты (на воркере не читаем чужие)
+                rows = await supabase_get("withdrawals", q)
+                _WD_CACHE.clear(); _WD_CACHE[ck] = (time.time(), rows)
             for r in rows:
                 n = int(r.get("account_number") or 0)
                 w = withdrawn.setdefault(n, {"stars": 0.0, "count": 0})
@@ -101,6 +111,7 @@ def register(app, get_accounts, check_admin_auth, supabase_get, get_center_meta=
                 "account": n,
                 "label": acc.label,
                 "ready": bool(acc.ready),
+                "held": bool(getattr(acc, "held", False)),
                 "dead": acc.dead,
                 "tg_id": getattr(me, "id", None),
                 "username": getattr(me, "username", None),

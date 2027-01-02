@@ -36,7 +36,7 @@ import uuid
 logger = logging.getLogger(__name__)
 
 BOOT_ID = uuid.uuid4().hex[:10]          # один на процесс
-HEARTBEAT_SEC = 15
+HEARTBEAT_SEC = int(os.getenv("LEASE_HEARTBEAT_SEC", "20"))
 STALE_SEC = int(os.getenv("LEASE_STALE_SEC", "60"))
 MAX_WAIT_SEC = int(os.getenv("LEASE_MAX_WAIT_SEC", "150"))
 FALLBACK_WAIT_SEC = int(os.getenv("LEASE_FALLBACK_WAIT_SEC", "20"))

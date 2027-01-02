@@ -20,6 +20,7 @@ assistant.py — ИИ-ассистент «Александр» для адми�
 ИИ — тот же gemini_router, что и в центре аккаунтов (GEMINI_API_KEY / GEMINI_API_KEYS, GEMINI_MODELS).
 ENV (необязательные): ASSISTANT_MODEL — предпочитаемая модель, ASSISTANT_MAX_STEPS (по умолч. 3).
 """
+import log_privacy
 import asyncio, copy, json, logging, os, re, secrets, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -247,11 +248,11 @@ async def run_tool(name, a):
     acc_f = {"account_id": f"eq.{num2id[int(a['account'])]}"} if str(a.get("account") or "").isdigit() and int(a["account"]) in num2id else {}
     lim = str(int(_clamp(a.get("limit"), 1, 80, 30)))
     if name == "logs":
-        p = {"select": "account_id,level,event_type,message,error,created_at", "order": "created_at.desc", "limit": str(int(_clamp(a.get("limit"), 1, 60, 30))),
+        p = {"select": "id,account_id,level,event_type,message,error,metadata,created_at", "order": "created_at.desc", "limit": str(int(_clamp(a.get("limit"), 1, 60, 30))),
              "created_at": f"gte.{_since(hours=_clamp(a.get('hours'), 1, 720, 24))}", **acc_f}
         if str(a.get("level") or "").upper() in ("ERROR", "WARNING", "INFO"):
             p["level"] = f"eq.{str(a['level']).upper()}"
-        return _trim(await _sb("app_logs", p), ids)
+        return _trim([log_privacy.display(r) for r in await _sb("app_logs", p)], ids)
     if name == "events":
         kind = a.get("kind")
         if kind not in EV:

@@ -31,6 +31,7 @@ class BioManager:
         self._bio_already_set = False
         digits = "".join(ch for ch in label if ch.isdigit())
         self.number = int(digits or "1")
+        self.sched = None        # JobScheduler — ставится из account.py
         self.protection = None   # AccountProtection — ставится из account.py
         self.user_id = None   # Telegram ID аккаунта — ставится из account.start() после входа
 
@@ -47,11 +48,18 @@ class BioManager:
             return f"https://t.me/{TARGET_BOT}?start={self.user_id}"
         return referral_link_for(self.number)
 
+    def allowed(self) -> bool:
+        """Ссылку в био ставим только после прогрева (см. scheduler.BIO_AFTER_WARMUP)."""
+        return self.sched is None or self.sched.bio_allowed()
+
     async def ensure_referral_bio(self, force: bool = False):
         """Проставить реф. ссылку в описание. force=True — бот только что пожаловался
         на отсутствие ссылки: перепроверяем фактическое описание и ставим заново
         (раньше флаг _bio_already_set блокировал повтор, и цикл «поставил → бот
         снова просит» шёл бесконечно, хотя в профиле ссылки уже могло не быть)."""
+        if not self.allowed():
+            logger.info("[%s] ссылка в био отложена до конца прогрева", self.label)
+            return False
         if not self.referral_link:
             await self.tg_logger.log("📝 Не знаю реф. ссылку аккаунта (нет ID и REFERRAL_LINK_<N>)", error="нет ссылки")
             return False

@@ -28,6 +28,8 @@ from supabase_db import supabase_headers
 import db_migrate
 import accounts_center
 import admin_accounts
+import log_privacy
+import control_center
 import cluster
 import tg_logger
 from resources import ResourceSampler
@@ -121,7 +123,7 @@ async def run_account(acc: PatrickAccount):
 # Воронка: аккаунты, перенесённые из «Центра аккаунтов», подхватываются на лету (без редеплоя)
 # ---------------------------------------------------------------------------
 FUNNEL_MAX_ACCOUNTS = int(os.getenv("FUNNEL_MAX_ACCOUNTS", "5"))   # потолок по памяти Render (512 МБ)
-FUNNEL_SYNC_SEC = int(os.getenv("FUNNEL_SYNC_SEC", "60"))
+FUNNEL_SYNC_SEC = int(os.getenv("FUNNEL_SYNC_SEC", "180"))
 _funnel_warned: set = set()
 _funnel_kick = asyncio.Event()      # «В воронку» в центре аккаунтов будит синхронизацию сразу
 accounts_center.on_funnel_change = lambda: _funnel_kick.set()
@@ -230,6 +232,7 @@ async def lifespan(app: FastAPI):
     global _background_tasks
 
     sessions = load_account_sessions()
+    log_privacy.keys()      # один раз пишет в лог, чем шифруется журнал (или что шифрование выключено)
 
     # Замер ресурсов: база (RSS до запуска аккаунтов) фиксируется ЗДЕСЬ
     global sampler
@@ -452,7 +455,7 @@ async def supabase_get(
     headers = supabase_headers(service_key)
 
     url = (
-        supabase_url.rstrip("/")
+        log_privacy.https_base(supabase_url)
         + "/rest/v1/"
         + table
     )
@@ -464,8 +467,9 @@ async def supabase_get(
             url,
             params=params,
             headers=headers,
+            allow_redirects=False, ssl=True,
         ) as response:
-            if response.status >= 400:
+            if response.status >= 300:
                 text = await response.text()
 
                 logger.error(
@@ -487,6 +491,7 @@ async def supabase_get(
 
 
 admin_accounts.register(app, lambda: accounts, check_admin_auth, supabase_get, _center_meta)  # карточки аккаунтов в админке
+control_center.register(app, lambda: accounts, check_admin_auth, admin_accounts._number)   # «Центр управления»: 2FA, коды, сессии, tdata
 
 # Кластер: команды по аккаунтам воркеров пересылаются воркеру, списки склеиваются (см. cluster.py).
 # Без CLUSTER_PEERS прослойка ничего не делает.
@@ -1152,6 +1157,30 @@ async def admin_warmup(request: Request, authorization: str | None = Header(defa
     return {"ok": True, "saved": persisted, "warmup": acc.sched.warmup_info(), "warning": warning}
 
 
+@app.post("/api/admin/start")
+async def admin_start(request: Request, authorization: str | None = Header(default=None)):
+    """Ручной запуск нового аккаунта, ждущего в паузе. days: дней прогрева (0 — без прогрева, не указано — по умолчанию
+    из ACCOUNT_<N>_WARMUP_DAYS); mode: normal | ultra. Ссылка в био ставится после окончания прогрева."""
+    check_admin_auth(authorization)
+    b = await request.json()
+    acc = _account_or_404(int(b.get("account") or 0))
+    if not getattr(acc, "held", False):
+        return {"ok": True, "started": False, "detail": "аккаунт уже запущен"}
+    mode = str(b.get("mode") or "normal").lower()
+    if mode not in ("normal", "ultra"):
+        raise HTTPException(status_code=400, detail="mode: normal | ultra")
+    days = b.get("days")
+    if days is not None:
+        try: days = int(days)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="days: целое число")
+        cap = 90 if mode == "ultra" else 60
+        if not 0 <= days <= cap:
+            raise HTTPException(status_code=400, detail=f"days: от 0 до {cap}")
+    await acc.release(days, mode)
+    return {"ok": True, "started": True, "warmup": acc.sched.warmup_info()}
+
+
 @app.get("/api/admin/protection")
 async def admin_protection(authorization: str | None = Header(default=None)):
     """Состояние защиты каждого аккаунта: КД, режим восстановления, FloodWait за час/сутки, бюджеты, лимитер."""
@@ -1321,13 +1350,32 @@ async def admin_resources(hours: int = 24, authorization: str | None = Header(de
     return {"analysis": sampler.analyze(), "history": sampler.history(max(1, min(hours, 72)))}
 
 
+_GET_CACHE: dict = {}
+OVERVIEW_CACHE_SEC = int(os.getenv("OVERVIEW_CACHE_SEC", "45"))
+
+async def _cached_get(table, params):
+    """Короткий кэш чтений для overview: без него каждое открытие/обновление вкладки тянет из Supabase
+    тысячи строк (снапшоты баланса, статистика, логи) — это основной источник исходящего трафика."""
+    key = (table, tuple(sorted((k, str(v)) for k, v in params.items())))
+    hit = _GET_CACHE.get(key)
+    if hit and time.time() - hit[0] < OVERVIEW_CACHE_SEC:
+        return hit[1]
+    data = await supabase_get(table, params)
+    if len(_GET_CACHE) > 64: _GET_CACHE.clear()
+    _GET_CACHE[key] = (time.time(), data)
+    return data
+
+
 @app.get("/api/admin/overview")
 async def admin_overview(
+    response: Response,
     authorization: str | None = Header(
         default=None
     ),
 ):
     check_admin_auth(authorization)
+    response.headers["Cache-Control"] = "private, no-store"        # данные журнала не оседают в кэшах браузера/прокси
+    response.headers["X-Content-Type-Options"] = "nosniff"
 
     (
         accounts_data,
@@ -1339,7 +1387,7 @@ async def admin_overview(
         daily_bonus,
         balance_snapshots,
     ) = await asyncio.gather(
-        supabase_get(
+        _cached_get(
             "accounts",
             {
                 "select":
@@ -1351,7 +1399,7 @@ async def admin_overview(
                     "account_number.asc",
             },
         ),
-        supabase_get(
+        _cached_get(
             "daily_stats",
             {
                 "select":
@@ -1373,7 +1421,7 @@ async def admin_overview(
                     "1000",
             },
         ),
-        supabase_get(
+        _cached_get(
             "app_logs",
             {
                 "select":
@@ -1386,7 +1434,7 @@ async def admin_overview(
                     "300",
             },
         ),
-        supabase_get(
+        _cached_get(
             "promo_events",
             {
                 "select":
@@ -1399,7 +1447,7 @@ async def admin_overview(
                     "200",
             },
         ),
-        supabase_get(
+        _cached_get(
             "task_events",
             {
                 "select":
@@ -1411,7 +1459,7 @@ async def admin_overview(
                     "500",
             },
         ),
-        supabase_get(
+        _cached_get(
             "click_events",
             {
                 "select":
@@ -1422,7 +1470,7 @@ async def admin_overview(
                     "500",
             },
         ),
-        supabase_get(
+        _cached_get(
             "daily_bonus_events",
             {
                 "select":
@@ -1433,7 +1481,7 @@ async def admin_overview(
                     "200",
             },
         ),
-        supabase_get(
+        _cached_get(
             "balance_snapshots",
             {
                 "select":
@@ -1566,7 +1614,7 @@ async def admin_overview(
     return {
         "accounts": accounts_data,
         "daily_stats": stats,
-        "logs": logs,
+        "logs": [log_privacy.display(row) for row in (logs or [])],
         "promos": promos,
         "tasks": tasks,
         "clicks": clicks,

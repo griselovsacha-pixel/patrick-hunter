@@ -150,7 +150,7 @@ class PatrickAccount:
 
         # Расписание задач в БД (переживает рестарт) + ручной запуск из админки
         self.sched = JobScheduler(self.db, label, index)
-        for _m in (self.daily, self.tasks, self.clicker):
+        for _m in (self.daily, self.tasks, self.clicker, self.bio_manager):
             _m.sched = self.sched
         if self.crawler:
             self.crawler.sched = self.sched
@@ -210,12 +210,37 @@ class PatrickAccount:
             # личная реф. ссылка = t.me/<бот>?start=<ID аккаунта> (раньше была зашита в config)
             self.bio_manager.user_id = self.me.id
 
-        self._register_bot_dm_handler()
         await self.db.set_connected(True)
 
         await self.tg_logger.setup()
         self.tg_logger.start_worker()
 
+        if self.sched.held:
+            await self._enter_hold()
+            return
+        await self._launch()
+
+    @property
+    def held(self) -> bool:
+        return bool(getattr(self.sched, "held", False))
+
+    async def _enter_hold(self):
+        """Новый аккаунт: подключён, но ничего не делает, пока его не запустят вручную (админка → «Запустить»)."""
+        self.ready = False
+        self._background_tasks = []
+        logger.info("[%s] на паузе: жду ручного запуска", self.label)
+        await self.tg_logger.log("⏸ Новый аккаунт подключён и ждёт ручного запуска в админке: ссылку в био не ставлю, бота не открываю")
+
+    async def release(self, days=None, mode: str = "normal"):
+        """Ручной запуск аккаунта, ждавшего в паузе."""
+        if not self.held:
+            return False
+        await self.sched.release(days, mode)
+        await self._launch()
+        return True
+
+    async def _launch(self):
+        self._register_bot_dm_handler()
         # Ловля промо/чеков поднимается РАНЬШЕ всего остального (био, баланс,
         # приветственный лог) — это самая срочная функция аккаунта.
         self.checks.install()  # событийное ожидание ответов бота-магазина
@@ -234,8 +259,10 @@ class PatrickAccount:
             # ультра-прогрев, «затишье»: профиль не трогаем, бота не открываем — только читаем канал
             logger.info("[%s] ультра-прогрев: затишье ещё %.1f дн. — био и баланс не трогаю", self.label,
                         self.sched.lurk_remaining() / 86400)
-        else:
+        elif self.bio_manager.allowed():
             await self.bio_manager.ensure_referral_bio()
+        else:
+            logger.info("[%s] прогрев идёт — ссылку в био поставлю после его окончания", self.label)
         # Баланс на старте не читаем (лишнее открытие бота при каждом рестарте): его обновят
         # ежедневка/задания, а здесь — один отложенный запрос с разбросом.
         self._background_tasks_delayed = asyncio.create_task(self._delayed_balance())
@@ -269,6 +296,18 @@ class PatrickAccount:
         if self.crawler:
             self._background_tasks.append(
                 asyncio.create_task(self._supervised("crawler", self.crawler.run_forever)))
+        if not self.bio_manager.allowed():
+            self._background_tasks.append(asyncio.create_task(self._bio_after_warmup()))
+
+    async def _bio_after_warmup(self):
+        """Ждём конца прогрева и только тогда ставим реф. ссылку в описание."""
+        while not self.bio_manager.allowed():
+            await asyncio.sleep(600)
+        try:
+            await self.bio_manager.ensure_referral_bio()
+            await self.tg_logger.log("🔗 Прогрев закончен — реф. ссылка поставлена в био")
+        except Exception as e:
+            logger.warning("[%s] био после прогрева: %s", self.label, e)
 
     async def fatal(self, reason: str):
         """Аккаунт больше работать не может (бан, отозванная сессия, двойной запуск): останавливаем

@@ -220,6 +220,9 @@ class DailyClaimer:
         с ним старый текст экрана Профиля), либо читал, но не проверял,
         ПРО ЧТО алерт, и одинаково молча ждал 24ч в обоих случаях."""
         if looks_like_bio_link_popup(alert_text):
+            if not self.bio_manager.allowed():
+                await self.tg_logger.log("📎 Бот просит ссылку в био, но аккаунт ещё прогревается — поставлю после прогрева")
+                return 6 * 60 * 60
             await self.tg_logger.log(f"📎 Бот просит ссылку в био (реальный алерт):\n{alert_text}")
             ok = await self.bio_manager.ensure_referral_bio(force=True)
             self._bio_retries = getattr(self, "_bio_retries", 0) + 1

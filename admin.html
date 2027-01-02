@@ -116,6 +116,9 @@
             <button class="nav-item" data-section="withdraw">
                 <svg class="ico"><use href="#i-out"/></svg><span>Выводы</span>
             </button>
+            <button class="nav-item" data-section="cc">
+                <svg class="ico"><use href="#i-shield"/></svg><span>Центр управления</span>
+            </button>
             <button class="nav-item" data-section="session">
                 <svg class="ico"><use href="#i-key"/></svg><span>Сессия</span>
             </button>
@@ -479,6 +482,23 @@
                         <button class="kn-chip" data-wf="problems">Проблемы</button>
                     </div>
                     <div id="wd-history"></div>
+                </div>
+            </section>
+
+            <section id="section-cc" class="section">
+                <div class="panel">
+                    <div class="panel-header">
+                        <div>
+                            <h2>Центр управления аккаунтом</h2>
+                            <span>Телефон, 2FA, коды входа, сессии, tdata и строка сессии. Данные берутся у работающего аккаунта.</span>
+                        </div>
+                    </div>
+                    <div class="sg-form">
+                        <select id="cc-acc" class="kn-search"></select>
+                        <button id="cc-reload" class="kn-btn">Обновить</button>
+                    </div>
+                    <div id="cc-status" class="kn-status"></div>
+                    <div id="cc-body" class="cc-body"></div>
                 </div>
             </section>
 

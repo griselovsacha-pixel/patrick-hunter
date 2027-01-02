@@ -1101,3 +1101,11 @@ a.kn-btn { text-decoration: none; display: inline-flex; align-items: center; }
 .sg-hint { flex: 1 1 100%; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .sg-check { flex: 1 1 100%; display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--muted); }
 .sg-check input { flex: 0 0 auto; margin-top: 3px; }
+.warm-state.held { display: block; border-color: #d99a2b; }
+
+.cc-body { display: grid; gap: 14px; margin-top: 14px; }
+.cc-card { border: 1px solid var(--line-2); border-radius: 12px; padding: 14px 16px; }
+.cc-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 4px 0; }
+.cc-row > span { color: var(--muted); min-width: 120px; font-size: 13px; }
+.cc-msg { border-top: 1px solid var(--line-2); padding: 8px 0; font-size: 13px; word-break: break-word; }
+.cc-code { font-size: 20px; letter-spacing: 2px; margin-right: 10px; }

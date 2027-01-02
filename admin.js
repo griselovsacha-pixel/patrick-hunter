@@ -1285,6 +1285,9 @@ function setupNavigation() {
                 if (section === "resources") {
                     loadResources();
                 }
+                if (section === "cc") {
+                    ccInit();
+                }
                 if (section === "withdraw") {
                     loadWithdraw();
                 }
@@ -1457,7 +1460,7 @@ async function loadControl(force) {
             else if (document.getElementById("section-accounts").classList.contains("active")) {
                 loadAccountsInfo().then(() => renderAccountsTable());
             }
-        }, 15000);
+        }, 45000);
     }
 }
 
@@ -1758,6 +1761,8 @@ function accountCard(a, titles) {
         started = escapeHtml(formatDate(i.started_at));
         const up = (Date.now() - new Date(i.started_at).getTime()) / 1000;
         if (up > 0 && a.ready) startedSub = "работает " + fmtSec(up);
+    } else if (i.held) {
+        started = "ждёт запуска"; startedSub = "нажмите «Запустить» во вкладке прогрева";
     } else if (!a.ready && !a.dead) {
         startedSub = "запускается…";
     }
@@ -2433,6 +2438,12 @@ function warmupPanel(a) {
     }
     const cur = w.enabled && w.mode ? w.mode : "normal";
     const days = w.enabled && w.days ? w.days : 5;
+    if ((accInfo[n] || {}).held) {
+        head = `<div class="warm-state held">${ico("leaf", "")}<b>Ждёт ручного запуска</b>
+            <span>Аккаунт подключён, но ничего не делает: ссылку в био не ставит, бота не открывает. Выберите прогрев ниже и нажмите «Запустить» — ссылка появится после его окончания.</span>
+            <div style="margin-top:10px"><button class="btn primary" data-astart="${n}">▶ Запустить с этим прогревом</button>
+            <button class="btn" data-astart0="${n}">Запустить без прогрева</button></div></div>`;
+    }
     return `${head}
         <h4 class="pn-h">Режим прогрева</h4>
         <div class="mode-cards">
@@ -2526,6 +2537,16 @@ function bindControlPanels() {
     });
     document.querySelectorAll("#ctl-list [data-ai-setup]").forEach(b => b.onclick = () =>
         window.PHAssistant && PHAssistant.openSetup({ target: "funnel", account: Number(b.dataset.aiSetup) }));
+    document.querySelectorAll("#ctl-list [data-astart],#ctl-list [data-astart0]").forEach(b => b.onclick = () => {
+        const n = Number(b.dataset.astart || b.dataset.astart0), nowarm = b.dataset.astart0 !== undefined;
+        const days = nowarm ? 0 : Number($(`wdays-${n}`).value);
+        const mode = $(`wmode-${n}`).value;
+        const cap = mode === "ultra" ? 90 : 60;
+        if (!nowarm && !(days >= 1 && days <= cap)) { $("ctl-status").textContent = `Дней прогрева: от 1 до ${cap}`; return; }
+        if (nowarm && !confirm("Запустить аккаунт сразу на полной нагрузке, без прогрева? Ссылка в био встанет сразу.")) return;
+        b.disabled = true;
+        ctlAction(() => postJson("/api/admin/start", { account: n, days, mode }), nowarm ? "Аккаунт запущен" : `Аккаунт запущен, прогрев ${days} дн.`);
+    });
     document.querySelectorAll("#ctl-list [data-wstop]").forEach(b => b.onclick = () => {
         b.disabled = true;
         ctlAction(() => postJson("/api/admin/warmup", { account: Number(b.dataset.wstop), days: 0 }), "Прогрев выключен");
@@ -3001,3 +3022,114 @@ document.addEventListener("DOMContentLoaded", () => {
         sgReset(); $("sg-status").textContent = "";
     });
 });
+
+
+// ───────────── Центр управления аккаунтом ─────────────
+let ccReady = false;
+const ccSt = (t, bad) => { const e = $("cc-status"); e.textContent = t || ""; e.style.color = bad ? "var(--danger, #d44)" : ""; };
+async function ccGet(path) {
+    const r = await fetch(path, { credentials: "same-origin" });
+    let d = {}; try { d = await r.json(); } catch (_) {}
+    if (!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+    return d;
+}
+const ccN = () => Number($("cc-acc").value);
+async function ccInit() {
+    if (!ccReady) {
+        ccReady = true;
+        $("cc-acc").onchange = ccLoad;
+        $("cc-reload").onclick = ccLoad;
+    }
+    try {
+        const d = await ccGet("/api/admin/accounts-info");
+        const cur = $("cc-acc").value;
+        $("cc-acc").innerHTML = (d.accounts || []).map(a =>
+            `<option value="${a.account}">#${a.account} ${escapeHtml(a.username ? "@" + a.username : (a.label || ""))}${a.node ? " · " + escapeHtml(a.node) : ""}${a.held ? " · ждёт запуска" : ""}</option>`).join("");
+        if (cur) $("cc-acc").value = cur;
+        ccLoad();
+    } catch (e) { ccSt(e.message, true); }
+}
+function ccBox(title, inner) { return `<div class="cc-card"><h4 class="pn-h">${title}</h4>${inner}</div>`; }
+const ccCopyBtn = (id) => `<button class="kn-btn" data-cccopy="${id}">Копировать</button>`;
+async function ccLoad() {
+    const n = ccN(); if (!n) return;
+    ccSt("Загрузка…"); $("cc-body").innerHTML = "";
+    try {
+        const i = await ccGet(`/api/admin/cc/info?account=${n}`);
+        ccSt("");
+        $("cc-body").innerHTML =
+            ccBox("Аккаунт", `<div class="cc-row"><span>Телефон</span><b id="cc-phone">${escapeHtml(i.phone || "—")}</b>${i.phone ? ccCopyBtn("cc-phone") : ""}</div>
+                <div class="cc-row"><span>Имя</span><b>${escapeHtml(i.name || "—")}</b></div>
+                <div class="cc-row"><span>Username</span><b>${i.username ? "@" + escapeHtml(i.username) : "—"}</b></div>
+                <div class="cc-row"><span>Telegram ID</span><b>${i.tg_id || "—"}</b></div>
+                <div class="cc-row"><span>2FA в Telegram</span><b>${i.has_2fa === null ? "—" : (i.has_2fa ? "включена" : "не установлена")}</b></div>`) +
+            ccBox("Пароль 2FA", `<div class="sg-hint">Telegram пароль не отдаёт. Здесь хранится то, что вы установили вручную и сохранили (в базе — в зашифрованном виде).</div>
+                <div class="cc-row"><input id="cc-2fa" class="kn-search" value="${escapeHtml(i.twofa || "")}" placeholder="Пароль 2FA" autocomplete="off">
+                <button id="cc-2fa-save" class="kn-btn kn-primary">Сохранить</button>${i.twofa ? ccCopyBtn("cc-2fa") : ""}</div>`) +
+            ccBox("Коды входа", `<div class="sg-hint">Последние сообщения от Telegram (777000). Чтобы получить новый код — начните вход в аккаунт в приложении и нажмите «Обновить».</div>
+                <button id="cc-codes-go" class="kn-btn">Показать коды</button><div id="cc-codes"></div>`) +
+            ccBox("Сессии (устройства)", `<button id="cc-sess-go" class="kn-btn">Показать сессии</button>
+                <button id="cc-sess-all" class="kn-btn kn-danger">Завершить все, кроме текущей</button><div id="cc-sess"></div>`) +
+            ccBox("Выгрузка аккаунта", `<div class="sg-hint">Каждая выгрузка создаёт НОВУЮ независимую авторизацию (её видно в списке сессий). Текущая сессия, которой работает бот, не выдаётся и не затрагивается.</div>
+                <button id="cc-str" class="kn-btn kn-primary">Строка сессии</button>
+                <button id="cc-tdata" class="kn-btn kn-primary">Скачать tdata (.zip)</button>
+                <div id="cc-out" style="display:none"><textarea id="cc-session" class="kn-search" rows="4" readonly></textarea>${ccCopyBtn("cc-session")}</div>`);
+        ccBind();
+    } catch (e) { ccSt(e.message, true); }
+}
+function ccBind() {
+    const n = ccN();
+    document.querySelectorAll("#cc-body [data-cccopy]").forEach(b => b.onclick = async () => {
+        const el = $(b.dataset.cccopy); const t = el.value !== undefined ? el.value : el.textContent;
+        try { await navigator.clipboard.writeText(t); b.textContent = "Скопировано"; setTimeout(() => b.textContent = "Копировать", 1500); } catch (_) {}
+    });
+    $("cc-2fa-save").onclick = async () => {
+        try { const r = await postJson("/api/admin/cc/twofa", { account: n, password: $("cc-2fa").value }); ccSt(r.saved ? "Пароль сохранён" : "Пароль удалён"); }
+        catch (e) { ccSt(e.message, true); }
+    };
+    $("cc-codes-go").onclick = async () => {
+        try {
+            const d = await ccGet(`/api/admin/cc/codes?account=${n}`);
+            $("cc-codes").innerHTML = d.messages.length ? d.messages.map(m =>
+                `<div class="cc-msg">${m.code ? `<b class="cc-code">${m.code}</b>` : ""}<small>${escapeHtml(formatDate(m.date))}</small><div>${escapeHtml(m.text)}</div></div>`).join("")
+                : "<div class='sg-hint'>Сообщений от Telegram нет</div>";
+        } catch (e) { ccSt(e.message, true); }
+    };
+    const sessions = async () => {
+        try {
+            const d = await ccGet(`/api/admin/cc/sessions?account=${n}`);
+            $("cc-sess").innerHTML = d.sessions.map(s => `<div class="cc-msg">
+                <b>${escapeHtml(s.device || "?")}</b> · ${escapeHtml(s.app || "")} ${escapeHtml(s.app_version || "")} ${s.current ? "<span class='node-tag'>текущая (бот)</span>" : ""}
+                <div><small>${escapeHtml(s.platform || "")} ${escapeHtml(s.system || "")} · IP ${escapeHtml(s.ip || "")} · ${escapeHtml(s.country || "")}</small></div>
+                <div><small>вход: ${escapeHtml(formatDate(s.created))} · активна: ${escapeHtml(formatDate(s.active))}</small></div>
+                ${s.current ? "" : `<button class="kn-btn kn-danger" data-sterm="${s.hash}">Завершить</button>`}</div>`).join("");
+            document.querySelectorAll("#cc-sess [data-sterm]").forEach(b => b.onclick = async () => {
+                if (!confirm("Завершить эту сессию?")) return;
+                try { const r = await postJson("/api/admin/cc/sessions/terminate", { account: n, hash: b.dataset.sterm }); ccSt(r.detail); sessions(); }
+                catch (e) { ccSt(e.message, true); }
+            });
+        } catch (e) { ccSt(e.message, true); }
+    };
+    $("cc-sess-go").onclick = sessions;
+    $("cc-sess-all").onclick = async () => {
+        if (!confirm("Завершить ВСЕ сессии, кроме текущей (бота)? Вы выйдете из аккаунта на всех остальных устройствах.")) return;
+        try { const r = await postJson("/api/admin/cc/sessions/terminate", { account: n, all: true }); ccSt(r.detail); sessions(); }
+        catch (e) { ccSt(e.message, true); }
+    };
+    $("cc-str").onclick = async (ev) => {
+        ev.target.disabled = true; ccSt("Создаю новую авторизацию…");
+        try { const r = await postJson("/api/admin/cc/session-string", { account: n }); $("cc-session").value = r.session; $("cc-out").style.display = ""; ccSt(r.note); }
+        catch (e) { ccSt(e.message, true); } finally { ev.target.disabled = false; }
+    };
+    $("cc-tdata").onclick = async (ev) => {
+        ev.target.disabled = true; ccSt("Собираю tdata…");
+        try {
+            const r = await fetch("/api/admin/cc/tdata", { method: "POST", credentials: "same-origin",
+                headers: { "Content-Type": "application/json" }, body: JSON.stringify({ account: n }) });
+            if (!r.ok) { let d = {}; try { d = await r.json(); } catch (_) {} throw new Error(d.detail || ("HTTP " + r.status)); }
+            const blob = await r.blob(); const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob); a.download = `tdata_account${n}.zip`; a.click(); URL.revokeObjectURL(a.href);
+            ccSt("tdata скачан. Распакуйте папку tdata в Telegram Desktop.");
+        } catch (e) { ccSt(e.message, true); } finally { ev.target.disabled = false; }
+    };
+}

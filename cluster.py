@@ -205,9 +205,11 @@ def nodes_status(local_info: dict) -> list:
 # ---------------------------------------------------------------------------
 # запросы «по аккаунту»: номер — в query (?account=N) или в JSON-теле {"account": N}
 ROUTED = {
-    "/api/admin/run", "/api/admin/proxy/mode", "/api/admin/proxy/url", "/api/admin/warmup",
+    "/api/admin/run", "/api/admin/start", "/api/admin/proxy/mode", "/api/admin/proxy/url", "/api/admin/warmup",
     "/api/admin/protection/clear", "/api/admin/probe-withdraw", "/api/admin/refresh-profile",
     "/api/admin/withdraw", "/api/admin/account-avatar", "/api/admin/proxies/check",
+    "/api/admin/cc/info", "/api/admin/cc/twofa", "/api/admin/cc/codes", "/api/admin/cc/sessions",
+    "/api/admin/cc/sessions/terminate", "/api/admin/cc/session-string", "/api/admin/cc/tdata",
 }
 # списки вида {"accounts": [...]}: локальный + воркеров
 MERGE_GET = {"/api/admin/jobs", "/api/admin/proxies", "/api/admin/protection", "/api/admin/accounts-info",

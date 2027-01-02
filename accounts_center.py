@@ -158,6 +158,14 @@ alter table center_accounts add column if not exists bot_number int;            
 alter table center_accounts add column if not exists added_manual date;                      -- дата добавления в воронку, заданная вручную
 alter table center_accounts add column if not exists worked_days_before int default 0;       -- сколько дней проработал до запуска в этой системе
 """
+# Колонки БЕЗ тяжёлого: avatar (base64-картинка) и profile_plan (в нём тоже аватарка). Фоновые циклы читают только их —
+# раньше каждые 30–60 с делался select * и с ними уходили мегабайты исходящего трафика Supabase.
+LITE = ("id, label, phone, tg_id, username, first_name, last_name, session_enc, status, lang, country, proxy, proxy_on, "
+        "proxy_status, proxy_ms, has_2fa, spam_status, spam_text, spam_checked_at, registered_at, notes, farm_enabled, "
+        "warmup_enabled, warmup_started_at, channels, wstate, api_id, api_hash, device, funnel_warmup_until, moved_at, "
+        "last_error, last_seen_ok, created_at, ai_plan, appeal, source, bot_number, added_manual, worked_days_before")
+LITE_PLAN = LITE + ", profile_plan"      # для планировщика прогрева (нужно знать, какие поля профиля заданы)
+
 COUNTRY = {"1": "US/CA", "7": "RU/KZ", "380": "UA", "886": "TW", "86": "CN", "44": "GB", "91": "IN",
            "62": "ID", "55": "BR", "90": "TR", "84": "VN", "49": "DE", "33": "FR", "48": "PL", "375": "BY"}
 
@@ -369,7 +377,7 @@ async def session_of(acc):
 async def funnel_accounts():
     """Для основного бота: аккаунты, перенесённые в воронку (сессия уже расшифрована). Аккаунты из переменных (source=env) сюда не входят — они уже запущены ботом."""
     if pool is None or fernet is None: return []
-    rows = await pool.fetch("select * from center_accounts where status='working' and farm_enabled and coalesce(source,'center')<>'env' order by id")
+    rows = await pool.fetch(f"select {LITE} from center_accounts where status='working' and farm_enabled and coalesce(source,'center')<>'env' order by id")
     out = []
     for r in rows:
         try: sess = dec(r)
@@ -395,7 +403,7 @@ async def funnel_meta():
 async def funnel_activity_info():
     """Фоновая активность центра у аккаунтов в воронке (чтение/реакции/комментарии) — для карточек админки. Ключ — id в центре."""
     if pool is None: return {}
-    rows = await pool.fetch("select * from center_accounts where status='working' and farm_enabled")
+    rows = await pool.fetch(f"select {LITE} from center_accounts where status='working' and farm_enabled")
     if not rows: return {}
     ids = [r["id"] for r in rows]; plan = await plan_cfg(); now = kyiv_now()
     d0 = now.replace(hour=0, minute=0, second=0, microsecond=0); d1 = d0 + timedelta(days=1)
@@ -876,22 +884,32 @@ async def run_task(t, plan):
         await log(acc["id"], "error", "прогрев поставлен на паузу: 3 неудачные сессии подряд. Проверь прокси/аккаунт и запусти снова")
         await event(acc["id"], "Прогрев поставлен <b>на паузу</b>: 3 неудачные сессии подряд. Проверь прокси и аккаунт, затем нажми «Запустить».", "crit")
 
+RUNNER_POLL_SEC = int(os.environ.get("CENTER_POLL_SEC", "60"))
+
 async def runner_loop():
     await asyncio.sleep(15); last_clean = 0
     while True:
         try:
-            plan = await plan_cfg()
-            for acc in await pool.fetch("select * from center_accounts where status='warming' and warmup_enabled and warmup_started_at is not null"):
-                try: await plan_day(acc, plan_for(acc, plan))
-                except Exception as e: logger.warning("plan_day %s: %r", acc["id"], e)
-            for acc in await pool.fetch("select * from center_accounts where status='working' and farm_enabled"):
-                try: await plan_funnel_day(acc, plan_for(acc, plan))
-                except Exception as e: logger.warning("plan_funnel_day %s: %r", acc["id"], e)
+            today = str(kyiv_now().date())
+            # Тянем строки только тех, кому сегодня ещё нужен план (раньше — все аккаунты целиком каждые 30 с)
+            warm = await pool.fetch(f"""select {LITE_PLAN} from center_accounts where status='warming' and warmup_enabled
+                and warmup_started_at is not null and coalesce(wstate->>'plan_date','') <> $1""", today)
+            fun = await pool.fetch(f"""select {LITE} from center_accounts where status='working' and farm_enabled
+                and coalesce(wstate->>'fa_plan_date','') <> $1 and coalesce(wstate->>'fa_off','') <> 'true'""", today)
+            if warm or fun:
+                plan = await plan_cfg()
+                for acc in warm:
+                    try: await plan_day(acc, plan_for(acc, plan))
+                    except Exception as e: logger.warning("plan_day %s: %r", acc["id"], e)
+                for acc in fun:
+                    try: await plan_funnel_day(acc, plan_for(acc, plan))
+                    except Exception as e: logger.warning("plan_funnel_day %s: %r", acc["id"], e)
             await pool.execute("update center_tasks set status='missed', result='пропущено: время вышло (сервер спал?)' where status='pending' and run_at < now()-interval '45 minutes'")
             await pool.execute("update center_tasks set status='failed', result='завис' where status='running' and run_at < now()-interval '30 minutes'")
             t = await pool.fetchrow("""select t.* from center_tasks t join center_accounts a on a.id=t.account_id
                 where t.status='pending' and t.run_at<=now() and ((a.status='warming' and a.warmup_enabled) or (a.status='working' and a.farm_enabled and (t.payload->>'funnel')='true')) order by t.run_at limit 1""")
             if t:
+                plan = await plan_cfg()
                 await run_task(t, plan); await asyncio.sleep(random.uniform(20, 90)); continue   # аккаунты строго по очереди
             if time.time() - last_clean > 120:
                 last_clean = time.time()
@@ -903,7 +921,7 @@ async def runner_loop():
         except asyncio.CancelledError: raise
         except Exception as e:
             logger.error("runner_loop: %r", e)
-        await asyncio.sleep(30)
+        await asyncio.sleep(RUNNER_POLL_SEC)
 
 
 # ───────────── снятие спамблока: мастер апелляции в @SpamBot ─────────────
@@ -1248,7 +1266,7 @@ async def monitor_one(acc):
 async def monitor_cycle(force=False):
     cfg = await notify_cfg()
     if not cfg["monitor"] and not force: return 0
-    rows = await pool.fetch("select * from center_accounts where status in ('new','warming','ready','working') order by id")
+    rows = await pool.fetch(f"select {LITE} from center_accounts where status in ('new','warming','ready','working') order by id")
     for acc in rows:
         try: await monitor_one(acc)
         except asyncio.CancelledError: raise
@@ -1259,7 +1277,7 @@ async def monitor_cycle(force=False):
     return len(rows)
 
 async def summary_text(compact=False):
-    rows = await pool.fetch("select * from center_accounts where status<>'banned' order by id")
+    rows = await pool.fetch(f"select {LITE} from center_accounts where status<>'banned' order by id")
     tasks = await pool.fetch("""select account_id, kind, status from center_tasks
         where (run_at at time zone 'Europe/Kyiv')::date=(now() at time zone 'Europe/Kyiv')::date""")
     com = {r["account_id"]: r["n"] for r in await pool.fetch("""select account_id, count(*) n from center_logs where kind='comment'

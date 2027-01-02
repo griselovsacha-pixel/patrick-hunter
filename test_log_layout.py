@@ -98,7 +98,7 @@ class CenterIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 if 'center_tasks' in query: return [dict(account_id=1, kind='session', status='done')]
                 return []
         async def cfg(): return dict(enabled=True)
-        ns = dict(log_layout=log_layout, esc=log_layout.escape, pool=Pool(), notify_cfg=cfg,
+        ns = dict(LITE='*', log_layout=log_layout, esc=log_layout.escape, pool=Pool(), notify_cfg=cfg,
                   notifier=SimpleNamespace(send=lambda text, **kwargs: sent.append((text, kwargs))),
                   LV={'ok': '✅'}, STATUS_RU={'working': 'в воронке'}, time=time,
                   bot_no=lambda a: 101, day_index=lambda a: 1,

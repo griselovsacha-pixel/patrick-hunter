@@ -28,6 +28,11 @@ ACCOUNT_STAGGER = int(os.getenv("SCHED_ACCOUNT_STAGGER_SEC", "240"))
 JOBS = ("daily", "tasks", "clicker", "crawler", "warmup", "settings", "lease", "protection")
 HIDDEN_JOBS = ("warmup", "settings", "lease", "protection")
 WARMUP_MAX_DAYS = 60
+# Новый аккаунт (ни одной выполненной задачи, прогрев не начат) ждёт ручного запуска из админки: подключается к Telegram,
+# но не ставит ссылку в био, не открывает бота и не запускает фоновые задачи. MANUAL_START=0 — старое поведение.
+MANUAL_START = os.getenv("MANUAL_START", "1").strip().lower() not in ("0", "false", "no", "off")
+# Реф. ссылку в био ставим только ПОСЛЕ прогрева (BIO_AFTER_WARMUP=0 — ставить сразу, как раньше)
+BIO_AFTER_WARMUP = os.getenv("BIO_AFTER_WARMUP", "1").strip().lower() not in ("0", "false", "no", "off")
 WARMUP_MIN_FACTOR = float(os.getenv("WARMUP_MIN_FACTOR", "0.2"))   # доля обычной нагрузки в первый день прогрева
 
 # ---------- УЛЬТРА-прогрев ----------
@@ -85,6 +90,7 @@ class JobScheduler:
                           "running": False, "data": {}} for j in JOBS}
         self.handlers = {}   # job -> callable() -> bool (запустить сейчас)
         self._loaded = False
+        self.held = False
         digits = "".join(ch for ch in label if ch.isdigit())
         self.number = int(digits or "1")
         # Прогрев теперь включается из админки (хранится в БД). Переменная
@@ -114,7 +120,28 @@ class JobScheduler:
             st["status"] = r.get("last_status")
             st["message"] = r.get("last_message")
             st["data"] = r.get("data") or {}
-        await self._warmup_boot()
+        self.held = False
+        if MANUAL_START and not self.setting("started"):
+            had_run = any(self.state[j]["next"] or self.state[j]["last"] for j in ("daily", "tasks", "clicker", "crawler"))
+            has_warm = bool((self.state["warmup"]["data"] or {}).get("start"))
+            self.held = not (had_run or has_warm)          # у уже работавших аккаунтов ничего не меняется
+            if self.held:
+                logger.info("[%s] новый аккаунт: жду ручного запуска из админки", self.label)
+        if not self.held:
+            await self._warmup_boot()
+
+    def bio_allowed(self) -> bool:
+        """Можно ли ставить реф. ссылку в био: только когда прогрев выключен или закончен."""
+        return (not BIO_AFTER_WARMUP) or self.phase() in ("off", "done")
+
+    async def release(self, days=None, mode: str = "normal") -> None:
+        """Ручной запуск нового аккаунта. days=None — прогрев по умолчанию из ACCOUNT_<N>_WARMUP_DAYS, 0 — без прогрева."""
+        await self.set_settings(started=_now().isoformat())
+        self.held = False
+        if days is None:
+            await self._warmup_boot()
+        else:
+            await self.start_warmup(int(days), mode)
 
     async def _save(self, job) -> bool:
         """True — запись попала в БД. Любой сбой БД не мешает работе (состояние живёт в памяти)."""

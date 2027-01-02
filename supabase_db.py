@@ -1,6 +1,7 @@
 """Supabase persistence for Patrick Hunter."""
 import json
 import logging
+import log_privacy
 import os
 import time
 from datetime import datetime, timezone
@@ -139,14 +140,15 @@ class SupabaseStore:
 
         async with self.session.request(
             method,
-            SUPABASE_URL + path,
+            log_privacy.https_base(SUPABASE_URL) + path,
             headers=headers,
             params=params,
             json=payload,
+            allow_redirects=False, ssl=True,      # только HTTPS с проверкой сертификата, без перенаправлений
         ) as resp:
             body = await resp.text()
 
-            if resp.status >= 400:
+            if resp.status >= 300:
                 raise RuntimeError(
                     f"Supabase HTTP {resp.status}: "
                     f"{body[:500]}"
@@ -289,7 +291,7 @@ class SupabaseStore:
             await self._request(
                 "POST",
                 "/rest/v1/app_logs",
-                payload=payload,
+                payload=log_privacy.seal(payload),
             )
         except Exception:
             logger.exception(
@@ -408,6 +410,7 @@ class SupabaseStore:
         params = {"account_number": f"eq.{self._account_number()}", "job": f"eq.{job}"}
         params["data->>boot"] = f"eq.{expect_boot}" if expect_boot is not None else "is.null"
         params["data->>seq"] = f"eq.{int(expect_seq)}" if expect_seq is not None else "is.null"
+        params["select"] = "account_number"        # нужен лишь факт обновления — не возвращаем всю строку
         rows = await self._request(
             "PATCH", "/rest/v1/job_schedule", params=params,
             payload={"data": data or {}, "last_status": "ok", "last_message": ""},
